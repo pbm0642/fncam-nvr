@@ -1,5 +1,6 @@
 package com.aivideo.app
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
@@ -8,6 +9,7 @@ import android.graphics.Paint
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -44,8 +46,12 @@ class TimelineRulerView @JvmOverloads constructor(
 
     private val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
 
-    private val zoomWindowsMin = intArrayOf(15, 30, 60, 120, 240)
-    private var zoomIndex = 2 // default 60 min
+    // Synology DS cam 9-level major tick intervals (in minutes):
+    // Default = 30m (index 4); Zoom In 4x: 10m, 5m, 3m, 1m; Zoom Out 4x: 60m(1h), 120m(2h), 240m(4h), 480m(8h)
+    private val majorStepsMin = intArrayOf(1, 3, 5, 10, 30, 60, 120, 240, 480)
+    private var zoomIndex = 4 // default 30 min
+    private var animatedMajorMin: Float = 30f
+    private var zoomAnimator: ValueAnimator? = null
 
     private var currentEpochSec: Long = System.currentTimeMillis() / 1000L
     private var recordings: List<RecordingItem> = emptyList()
@@ -72,27 +78,46 @@ class TimelineRulerView @JvmOverloads constructor(
 
     fun getCurrentEpochSec(): Long = currentEpochSec
 
+    fun currentZoomLabel(): String {
+        val m = majorStepsMin[zoomIndex]
+        return if (m >= 60) "${m / 60} 小时" else "${m} 分钟"
+    }
+
     fun zoomIn(): Boolean {
         if (zoomIndex > 0) {
             zoomIndex--
-            invalidate()
+            animateZoomTo(majorStepsMin[zoomIndex].toFloat())
             return true
         }
         return false
     }
 
     fun zoomOut(): Boolean {
-        if (zoomIndex < zoomWindowsMin.size - 1) {
+        if (zoomIndex < majorStepsMin.size - 1) {
             zoomIndex++
-            invalidate()
+            animateZoomTo(majorStepsMin[zoomIndex].toFloat())
             return true
         }
         return false
     }
 
+    private fun animateZoomTo(targetMajorMin: Float) {
+        zoomAnimator?.cancel()
+        zoomAnimator = ValueAnimator.ofFloat(animatedMajorMin, targetMajorMin).apply {
+            duration = 260L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                animatedMajorMin = anim.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
     private fun secondsPerPixel(): Double {
         val w = width.coerceAtLeast(1)
-        return (zoomWindowsMin[zoomIndex] * 60.0) / w.toDouble()
+        // Show ~2.8 major intervals across the screen width, matching DS cam density
+        return (animatedMajorMin * 2.8 * 60.0) / w.toDouble()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -145,20 +170,26 @@ class TimelineRulerView @JvmOverloads constructor(
             canvas.drawRect(ex - 2.5f, trackTop, ex + 2.5f, trackTop + 8f, eventPaint)
         }
 
-        val majorStepSec = when (zoomWindowsMin[zoomIndex]) {
-            15 -> 300L
-            30 -> 600L
-            60 -> 1800L
-            120 -> 3600L
-            else -> 7200L
+        val majorMin = majorStepsMin[zoomIndex]
+        val majorStepSec = majorMin * 60L
+        val subdivisions = when (majorMin) {
+            1 -> 4L      // 15s minor ticks
+            3 -> 3L      // 1m minor ticks
+            5 -> 5L      // 1m minor ticks
+            10 -> 5L     // 2m minor ticks
+            30 -> 3L     // 10m minor ticks
+            60 -> 4L     // 15m minor ticks
+            120 -> 4L    // 30m minor ticks
+            240 -> 4L    // 1h minor ticks
+            else -> 4L   // 2h minor ticks
         }
-        val minorStepSec = majorStepSec / 3L
+        val minorStepSec = (majorStepSec / subdivisions).coerceAtLeast(15L)
 
         val firstMinor = floor(leftSec.toDouble() / minorStepSec).toLong() * minorStepSec
         var t = firstMinor
         while (t <= rightSec + minorStepSec) {
             val x = centerX + ((t - currentEpochSec) / spp).toFloat()
-            if (x >= -40f && x <= w + 40f) {
+            if (x >= -48f && x <= w + 48f) {
                 val isMajor = (t % majorStepSec == 0L)
                 val tickH = if (isMajor) 12f else 6f
                 canvas.drawLine(x, trackTop - tickH, x, trackTop, tickPaint)

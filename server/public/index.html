@@ -29,7 +29,7 @@
       </div>
       <nav class="nav">
         <button class="nav-item active" data-tab="live">📺 多路实时观看</button>
-        <button class="nav-item" data-tab="playback">🎞 录像回放</button>
+        <button class="nav-item" data-tab="playback">🎞 时间轴录像回放</button>
         <button class="nav-item" data-tab="events">🔔 移动侦测事件</button>
         <button class="nav-item" data-tab="devices">📹 摄像机管理</button>
         <button class="nav-item" data-tab="settings">⚙ 系统与存储设置</button>
@@ -50,21 +50,57 @@
         <div id="liveGrid" class="live-grid"></div>
       </section>
 
-      <!-- 录像回放 -->
+      <!-- 仿群晖 DS cam 时间轴录像回放 -->
       <section id="tab-playback" class="tab-panel hidden">
         <div class="panel-header">
-          <h2>录像回放</h2>
+          <h2>时间轴录像回放</h2>
           <div class="toolbar">
             <input id="recDate" type="date" class="input inline" />
             <select id="recDevice" class="input inline"></select>
-            <button id="btnLoadRecs" class="btn primary">查询</button>
+            <button id="btnLoadRecs" class="btn primary">刷新录像</button>
+            <a id="btnDownloadCurrent" class="btn hidden" download>下载当前录像</a>
           </div>
         </div>
+
         <div class="playback-layout">
-          <div class="player-box">
-            <video id="playbackVideo" controls playsinline></video>
-            <div id="playbackMeta" class="playback-meta">请从右侧选择录像播放</div>
+          <div class="player-column">
+            <div class="player-box">
+              <video id="playbackVideo" playsinline></video>
+              <div id="playbackMeta" class="playback-meta">拖动下方时间轴或点击右侧录像开始回放</div>
+            </div>
+
+            <!-- 仿 DS cam 时间轴控制区 -->
+            <div class="web-timeline-panel">
+              <div class="wt-controls">
+                <div class="wt-left">
+                  <button id="wtPlayPause" class="wt-btn">⏸ 暂停</button>
+                  <button id="wtSpeed" class="wt-btn">1.0x</button>
+                </div>
+                <div class="wt-bubble-wrap">
+                  <div id="wtTimeBubble" class="wt-bubble">--:--:--</div>
+                  <div class="wt-triangle"></div>
+                </div>
+                <div class="wt-right">
+                  <span id="wtZoomBadge" class="wt-zoom-badge">刻度: 30分钟</span>
+                  <button id="wtLatest" class="wt-btn blue">最新录像</button>
+                </div>
+              </div>
+
+              <canvas id="webTimelineCanvas" class="wt-canvas" height="72"></canvas>
+
+              <div class="wt-actions">
+                <button id="wtPrevEvent" class="wt-act">⏮ 上一个事件</button>
+                <button id="wtNextEvent" class="wt-act">⏭ 下一个事件</button>
+                <span class="wt-sep"></span>
+                <button id="wtRewind10" class="wt-act">⏪ 快退 10s</button>
+                <button id="wtForward10" class="wt-act">⏩ 快进 10s</button>
+                <span class="wt-sep"></span>
+                <button id="wtZoomIn" class="wt-act">⊕ 放大刻度</button>
+                <button id="wtZoomOut" class="wt-act">⊖ 缩小刻度</button>
+              </div>
+            </div>
           </div>
+
           <div id="recList" class="list-box"></div>
         </div>
       </section>
@@ -100,7 +136,7 @@
           <div class="card">
             <h3>移动侦测与录像参数</h3>
             <label class="field">
-              <span>移动侦测灵敏度（1~100，数值越小越灵敏，默认 12）</span>
+              <span>NAS 算法灵敏度（1~100，数值越小越灵敏，默认 12）</span>
               <input id="setSensitivity" type="number" min="1" max="100" class="input" />
             </label>
             <label class="field">
@@ -112,10 +148,10 @@
               <input id="setPreRecord" type="number" min="0" max="15" class="input" />
             </label>
             <label class="field">
-              <span>录像体积策略</span>
+              <span>全局录像体积策略</span>
               <select id="setQuality" class="input">
-                <option value="copy">原画直存（极低 CPU，文件较大）</option>
-                <option value="compress">压缩省空间（H.264 15fps 900k，体积小 3~5 倍）</option>
+                <option value="copy">原画直存（极低 CPU，按摄像机串流设置决定）</option>
+                <option value="compress">强制压缩省空间（H.264 15fps，体积小 3~5 倍）</option>
               </select>
             </label>
             <label class="field">
@@ -146,47 +182,136 @@
     </main>
   </div>
 
-  <!-- 添加/编辑摄像机弹窗 -->
+  <!-- 仿群晖 4 标签页摄像机编辑弹窗 -->
   <div id="deviceModal" class="modal hidden">
-    <div class="modal-card">
-      <h3 id="modalTitle">添加摄像机</h3>
-      <label class="field">
-        <span>摄像机名称</span>
-        <input id="devName" class="input" placeholder="例如：门左" />
-      </label>
-      <label class="field">
-        <span>快捷模板（乐橙 / 大华）</span>
-        <div class="toolbar">
-          <button type="button" id="tplImouMain" class="btn small">乐橙主码流模板</button>
-          <button type="button" id="tplImouSub" class="btn small">乐橙子码流(省空间)</button>
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3 id="modalTitle">编辑摄像机</h3>
+        <div class="modal-tabs">
+          <button type="button" class="mtab active" data-mtab="basic">常规与串流</button>
+          <button type="button" class="mtab" data-mtab="schedule">计划管理 (7×24)</button>
+          <button type="button" class="mtab" data-mtab="motion">侦测与抗干扰</button>
+          <button type="button" class="mtab" data-mtab="roi">侦测区域 (16×9)</button>
         </div>
-      </label>
-      <label class="field">
-        <span>RTSP 地址（含账号密码）</span>
-        <input id="devRtsp" class="input" placeholder="rtsp://admin:密码@192.168.10.34:554/cam/realmonitor?channel=1&subtype=0" />
-      </label>
-      <label class="field">
-        <span>录像模式</span>
-        <select id="devMode" class="input">
-          <option value="motion">仅移动侦测录像（推荐，平时不录）</option>
-          <option value="continuous">24 小时连续分段录像</option>
-          <option value="off">关闭录像（仅实时预览）</option>
-        </select>
-      </label>
-      <label class="field">
-        <span>移动侦测来源（仅“移动侦测录像”生效）</span>
-        <select id="devMotionSource" class="input">
-          <option value="nvr">NAS 本机算法侦测（兼容所有摄像机）</option>
-          <option value="onvif">摄像机内置侦测 (ONVIF 事件，NAS 零 CPU)</option>
-        </select>
-      </label>
-      <label class="field" id="onvifPortField">
-        <span>摄像机 ONVIF 端口（默认 80）</span>
-        <input id="devOnvifPort" type="number" min="1" max="65535" class="input" value="80" />
-      </label>
+      </div>
+
+      <!-- Tab 1: 常规与串流 -->
+      <div id="mtab-basic" class="mtab-pane">
+        <label class="field">
+          <span>摄像机名称</span>
+          <input id="devName" class="input" placeholder="例如：门左" />
+        </label>
+        <label class="field">
+          <span>快捷模板（乐橙 / 大华）</span>
+          <div class="toolbar">
+            <button type="button" id="tplImouMain" class="btn small">乐橙主码流模板</button>
+            <button type="button" id="tplImouSub" class="btn small">乐橙子码流(省空间)</button>
+          </div>
+        </label>
+        <label class="field">
+          <span>RTSP 地址（含账号密码）</span>
+          <input id="devRtsp" class="input" placeholder="rtsp://admin:密码@192.168.10.34:554/cam/realmonitor?channel=1&subtype=0" />
+        </label>
+        <div class="stream-grid">
+          <label class="field">
+            <span>录像分辨率</span>
+            <select id="devStreamRes" class="input">
+              <option value="original">保持摄像机原画（省 CPU）</option>
+              <option value="1920x1080">1920x1080 (1080P)</option>
+              <option value="1280x720">1280x720 (720P 省空间)</option>
+              <option value="640x360">640x360 (流畅极省空间)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>帧频 (FPS)</span>
+            <select id="devStreamFps" class="input">
+              <option value="0">保持原帧率</option>
+              <option value="10">10 FPS</option>
+              <option value="15">15 FPS（推荐）</option>
+              <option value="20">20 FPS</option>
+              <option value="25">25 FPS</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>图像品质 (重编码时生效)</span>
+            <select id="devStreamQuality" class="input">
+              <option value="5">5（最高）</option>
+              <option value="4">4（较高）</option>
+              <option value="3">3（标准）</option>
+              <option value="2">2（省空间）</option>
+              <option value="1">1（最低）</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <!-- Tab 2: 计划管理 (7x24) -->
+      <div id="mtab-schedule" class="mtab-pane hidden">
+        <div class="toolbar" style="justify-content: space-between;">
+          <label class="check-row">
+            <input id="devScheduleEnabled" type="checkbox" />
+            <span>启用 7×24 小时录像计划（关闭时按下方默认模式运行）</span>
+          </label>
+          <select id="devMode" class="input inline">
+            <option value="motion">默认：仅移动侦测录像</option>
+            <option value="continuous">默认：24 小时连续录像</option>
+            <option value="off">默认：关闭录像</option>
+          </select>
+        </div>
+        <div class="brush-bar">
+          <button type="button" class="brush-btn active" data-brush="m"><span class="dot green"></span>动作侦测</button>
+          <button type="button" class="brush-btn" data-brush="c"><span class="dot gray"></span>连续录像</button>
+          <button type="button" class="brush-btn" data-brush="o"><span class="dot clear"></span>清除(不录)</button>
+          <button type="button" id="btnSchedFillMotion" class="btn small">全选动作侦测</button>
+          <button type="button" id="btnSchedFillCont" class="btn small">全选连续</button>
+        </div>
+        <div id="scheduleGrid" class="schedule-grid"></div>
+      </div>
+
+      <!-- Tab 3: 移动侦测与抗干扰 -->
+      <div id="mtab-motion" class="mtab-pane hidden">
+        <label class="field">
+          <span>检测来源</span>
+          <select id="devMotionSource" class="input">
+            <option value="onvif">按摄像机 (ONVIF 内置事件，NAS 零 CPU)</option>
+            <option value="nvr">按 FnCam NAS 本机算法（支持自定义侦测区域与抗干扰）</option>
+          </select>
+        </label>
+        <label class="field" id="onvifPortField">
+          <span>摄像机 ONVIF 端口（默认 80）</span>
+          <input id="devOnvifPort" type="number" min="1" max="65535" class="input" value="80" />
+        </label>
+        <label class="check-row">
+          <input id="devAntiInterference" type="checkbox" checked />
+          <span>开启抗干扰过滤（自动滤掉夜视红外切换、开关灯突变与 1 秒飞虫闪光）</span>
+        </label>
+        <label class="check-row">
+          <input id="devTriggerOnInterference" type="checkbox" />
+          <span>检测到干扰时，还会触发动作检测事件</span>
+        </label>
+      </div>
+
+      <!-- Tab 4: 侦测区域 (16x9) -->
+      <div id="mtab-roi" class="mtab-pane hidden">
+        <div class="roi-stage" id="roiStage">
+          <img id="roiBgImg" alt="点击下方刷新底图加载当前画面" />
+          <div id="roiGrid" class="roi-grid"></div>
+        </div>
+        <div class="toolbar" style="justify-content: space-between; margin-top: 8px;">
+          <div class="toolbar">
+            <button type="button" id="roiToolAdd" class="btn small primary">+ 添加区域</button>
+            <button type="button" id="roiToolErase" class="btn small">- 擦除区域</button>
+            <button type="button" id="roiToolAll" class="btn small">全选</button>
+            <button type="button" id="roiToolClear" class="btn small">清空</button>
+          </div>
+          <button type="button" id="btnRefreshRoiSnap" class="btn small">刷新实时底图</button>
+        </div>
+        <div style="font-size:12px;color:#94a3b8;">提示：蓝色区域为生效侦测范围，鼠标按住拖拽即可涂抹/擦除（使用「NAS 本机算法」时生效）。</div>
+      </div>
+
       <div class="modal-actions">
         <button id="btnCancelDev" class="btn ghost">取消</button>
-        <button id="btnSaveDev" class="btn primary">保存</button>
+        <button id="btnSaveDev" class="btn primary">保存配置</button>
       </div>
     </div>
   </div>

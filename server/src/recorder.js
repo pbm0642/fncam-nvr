@@ -8,10 +8,25 @@ const mediamtx = require('./mediamtx');
 const { createOnvifMotionWatcher } = require('./onvif-events');
 
 // Per-camera runtime state
-const motionDetectors = new Map();   // deviceId -> { proc, onvifWatcher, motionSource, status, statusText, ... }
+const motionDetectors = new Map();   // deviceId -> { proc, onvifWatcher, motionSource, status, statusText, consecutiveHits, ... }
 const preRecordBuffers = new Map();  // deviceId -> { proc, dir, stopped, restartTimer }
 const continuousWorkers = new Map(); // deviceId -> { proc, currentRecId, stopped, restartTimer }
 const activeRecProcs = new Map();    // recId -> { proc, filePath, deviceId, startedAtMs }
+const appliedModes = new Map();      // deviceId -> 'motion' | 'continuous' | 'off'
+
+function effectiveRecordMode(device) {
+  if (device.schedule_enabled && Array.isArray(device.schedule) && device.schedule.length === 7) {
+    const now = new Date();
+    const dow = now.getDay(); // 0=周日 .. 6=周六
+    const hr = now.getHours();
+    const row = String(device.schedule[dow] || '');
+    const ch = row[hr] || 'm';
+    if (ch === 'c') return 'continuous';
+    if (ch === 'o') return 'off';
+    return 'motion';
+  }
+  return device.record_mode || 'motion';
+}
 
 function shmBaseDir() {
   return fs.existsSync('/dev/shm')
@@ -64,21 +79,29 @@ function captureSnapshot(device) {
   });
 }
 
-function buildEncodeArgs(quality) {
-  if (quality === 'compress') {
-    return [
-      '-c:v', 'libx264',
-      '-preset', 'ultrafast',
-      '-r', '15',
-      '-b:v', '900k',
-      '-maxrate', '1200k',
-      '-bufsize', '2400k',
-      '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac',
-      '-b:a', '64k'
-    ];
+function buildEncodeArgs(device, globalQuality) {
+  const res = (device && device.stream_resolution) || 'original';
+  const fps = Number((device && device.stream_fps) || 0);
+  const qualityLevel = Math.max(1, Math.min(5, Number((device && device.stream_quality) || 3)));
+  const needTranscode = globalQuality === 'compress' || (res && res !== 'original') || fps > 0;
+
+  if (!needTranscode) {
+    return ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '64k'];
   }
-  return ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '64k'];
+
+  const crfMap = { 5: '20', 4: '23', 3: '26', 2: '29', 1: '32' };
+  const args = ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', crfMap[qualityLevel] || '26', '-pix_fmt', 'yuv420p'];
+  if (res === '1920x1080' || res === '1280x720' || res === '640x360') {
+    const [w, h] = res.split('x');
+    args.push('-vf', `scale=${w}:${h}`);
+  }
+  if (fps > 0) {
+    args.push('-r', String(fps));
+  } else if (globalQuality === 'compress') {
+    args.push('-r', '15');
+  }
+  args.push('-c:a', 'aac', '-b:a', '64k');
+  return args;
 }
 
 /**
@@ -108,7 +131,7 @@ function startPreRecordBuffer(device) {
       '-rtsp_transport', 'tcp',
       '-i', getInputUrl(device),
       '-map', '0:v:0', '-map', '0:a:0?',
-      ...buildEncodeArgs(quality),
+      ...buildEncodeArgs(device, quality),
       '-f', 'hls',
       '-hls_time', '2',
       '-hls_list_size', '8',
@@ -251,7 +274,7 @@ function startMotionRecording(device) {
     '-rtsp_transport', 'tcp',
     '-i', getInputUrl(device),
     '-map', '0:v:0', '-map', '0:a:0?',
-    ...buildEncodeArgs(quality),
+    ...buildEncodeArgs(device, quality),
     '-f', 'mpegts',
     postTsPath
   ];
@@ -365,6 +388,7 @@ function startMotionDetector(device) {
     statusText: motionSource === 'onvif' ? '正在连接 ONVIF 事件...' : 'NAS 算法侦测中',
     stopped: false,
     prevFrame: null,
+    consecutiveHits: 0,
     activeRecId: null,
     lastMotionMs: 0,
     lastEventMs: 0,
@@ -444,17 +468,54 @@ function analyzeFrame(device, state, frame) {
   const sensitivity = Math.max(1, Math.min(100, Number(db.settings.motion_sensitivity || 12)));
   const ratioThreshold = sensitivity / 1000;
 
+  // 16x9 ROI 掩码（160x90 画面正好对应每格 10x10 像素）
+  const roi = typeof device.motion_roi === 'string' && device.motion_roi.length === 144
+    ? device.motion_roi
+    : null;
+
   let changed = 0;
-  const len = frame.length;
-  for (let i = 0; i < len; i++) {
-    const diff = Math.abs(frame[i] - state.prevFrame[i]);
-    if (diff > 24) changed++;
+  let activePixels = 0;
+  const W = 160;
+  const H = 90;
+
+  for (let y = 0; y < H; y++) {
+    const cellRow = (y / 10) | 0;
+    const rowOffset = y * W;
+    for (let x = 0; x < W; x++) {
+      if (roi) {
+        const cellCol = (x / 10) | 0;
+        if (roi[cellRow * 16 + cellCol] !== '1') continue;
+      }
+      activePixels++;
+      const idx = rowOffset + x;
+      const diff = Math.abs(frame[idx] - state.prevFrame[idx]);
+      if (diff > 24) changed++;
+    }
   }
   state.prevFrame = Buffer.from(frame);
 
-  const ratio = changed / len;
+  if (activePixels === 0) return;
+  const ratio = changed / activePixels;
+
+  // 抗干扰判断：>55% 区域瞬间突变通常是开灯/夜视红外切换/强车灯闪烁
+  const antiInterference = device.anti_interference !== false;
+  const triggerOnInterference = Boolean(device.trigger_on_interference);
+  if (antiInterference && ratio >= 0.55) {
+    if (!triggerOnInterference) {
+      state.consecutiveHits = 0;
+      return;
+    }
+  }
+
   if (ratio >= ratioThreshold) {
-    triggerMotionHit(device, state, `检测到画面移动 (${(ratio * 100).toFixed(1)}%)`);
+    state.consecutiveHits = (state.consecutiveHits || 0) + 1;
+    // 抗干扰开启时要求连续 2 帧（2 秒）检测到移动，滤掉飞虫/瞬间闪光
+    const minHits = antiInterference ? 2 : 1;
+    if (state.consecutiveHits >= minHits) {
+      triggerMotionHit(device, state, `检测到画面移动 (${(ratio * 100).toFixed(1)}%)`);
+    }
+  } else {
+    state.consecutiveHits = 0;
   }
 }
 
@@ -519,7 +580,7 @@ function startContinuousRecorder(device) {
       '-i', getInputUrl(device),
       '-t', String(segSec),
       '-map', '0:v:0', '-map', '0:a:0?',
-      ...buildEncodeArgs(quality),
+      ...buildEncodeArgs(device, quality),
       '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
       filePath
     ];
@@ -557,11 +618,16 @@ function stopContinuousRecorder(deviceId) {
   continuousWorkers.delete(deviceId);
 }
 
-function applyDeviceWorkers(device) {
+function applyDeviceWorkers(device, forceRestart = true) {
+  const mode = effectiveRecordMode(device);
+  if (!forceRestart && appliedModes.get(device.id) === mode) {
+    return;
+  }
+  appliedModes.set(device.id, mode);
+
   stopMotionDetector(device.id);
   stopContinuousRecorder(device.id);
 
-  const mode = device.record_mode || 'motion';
   if (mode === 'motion') {
     startMotionDetector(device);
   } else if (mode === 'continuous') {
@@ -569,7 +635,17 @@ function applyDeviceWorkers(device) {
   }
 }
 
+function tickSchedules() {
+  const db = store.getDb();
+  for (const dev of db.devices) {
+    if (dev.schedule_enabled) {
+      applyDeviceWorkers(dev, false);
+    }
+  }
+}
+
 function stopAllForDevice(deviceId) {
+  appliedModes.delete(deviceId);
   stopMotionDetector(deviceId);
   stopContinuousRecorder(deviceId);
 }
@@ -636,6 +712,8 @@ function getDeviceRuntimeStatus(deviceId) {
 
 module.exports = {
   applyDeviceWorkers,
+  tickSchedules,
+  effectiveRecordMode,
   stopAllForDevice,
   captureSnapshot,
   runStorageCleanup,

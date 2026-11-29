@@ -232,13 +232,17 @@ class MultiViewActivity : AppCompatActivity() {
             if (nowSec - target <= 3) switchToLive() else seekAllToEpoch(target)
         }
         findViewById<View>(R.id.btnZoomIn).setOnClickListener {
-            if (!timelineRuler.zoomIn()) {
-                Toast.makeText(this, "已是最大刻度", Toast.LENGTH_SHORT).show()
+            if (timelineRuler.zoomIn()) {
+                Toast.makeText(this, "时间刻度: ${timelineRuler.currentZoomLabel()}", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "已是最大刻度 (1 分钟)", Toast.LENGTH_SHORT).show()
             }
         }
         findViewById<View>(R.id.btnZoomOut).setOnClickListener {
-            if (!timelineRuler.zoomOut()) {
-                Toast.makeText(this, "已是最小刻度", Toast.LENGTH_SHORT).show()
+            if (timelineRuler.zoomOut()) {
+                Toast.makeText(this, "时间刻度: ${timelineRuler.currentZoomLabel()}", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "已是最小刻度 (8 小时)", Toast.LENGTH_SHORT).show()
             }
         }
         findViewById<View>(R.id.btnBottomPlayback).setOnClickListener {
@@ -751,14 +755,14 @@ class MultiViewActivity : AppCompatActivity() {
 
     private fun updateRulerFilter() {
         val visibleIds = slots.map { it.device.id }.toSet()
-        val targetId = focusedDeviceId
-        val recs = if (targetId != null && allRecordings.any { it.deviceId == targetId }) {
-            allRecordings.filter { it.deviceId == targetId }
+        // 单路全屏时只显示当前一路；多路观看时显示页面全部可见摄像机的录像合集（与群晖 DS cam 一致）
+        val recs = if (singleFullscreenDeviceId != null) {
+            allRecordings.filter { it.deviceId == singleFullscreenDeviceId }
         } else {
             allRecordings.filter { it.deviceId in visibleIds }.ifEmpty { allRecordings }
         }
-        val evs = if (targetId != null && allEvents.any { it.deviceId == targetId }) {
-            allEvents.filter { it.deviceId == targetId }
+        val evs = if (singleFullscreenDeviceId != null) {
+            allEvents.filter { it.deviceId == singleFullscreenDeviceId }
         } else {
             allEvents.filter { it.deviceId in visibleIds }.ifEmpty { allEvents }
         }
@@ -1031,7 +1035,9 @@ class MultiViewActivity : AppCompatActivity() {
     private fun startTicker() {
         tickerJob?.cancel()
         tickerJob = lifecycleScope.launch {
+            var tickCount = 0
             while (isActive) {
+                tickCount++
                 if (isLiveMode) {
                     currentEpochSec = System.currentTimeMillis() / 1000L
                     timelineRuler.setCurrentEpochSec(currentEpochSec)
@@ -1046,6 +1052,10 @@ class MultiViewActivity : AppCompatActivity() {
                         timelineRuler.setCurrentEpochSec(posSec)
                         updateTimeBubble(posSec)
                     }
+                }
+                // 每 30 秒自动刷新当天录像与事件列表，新录完的片段自动显示蓝条
+                if (tickCount % 30 == 0) {
+                    refreshTimelineDataForDate(selectedDate)
                 }
                 delay(1000L)
             }

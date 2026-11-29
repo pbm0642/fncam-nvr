@@ -91,6 +91,8 @@ function presentDevice(dev, pathStatus = null) {
     const m = rtspUrl.match(/@([^/:]+)/) || rtspUrl.match(/rtsp:\/\/([^/:]+)/i);
     if (m) host = m[1];
   }
+  const defaultSchedule = Array(7).fill('m'.repeat(24));
+  const defaultRoi = '1'.repeat(144);
   return {
     id: dev.id,
     name: dev.name,
@@ -98,8 +100,17 @@ function presentDevice(dev, pathStatus = null) {
     host,
     rtsp_url: rtspUrl,
     record_mode: dev.record_mode || 'motion',
+    effective_mode: recorder.effectiveRecordMode(dev),
+    schedule_enabled: Boolean(dev.schedule_enabled),
+    schedule: Array.isArray(dev.schedule) && dev.schedule.length === 7 ? dev.schedule : defaultSchedule,
     motion_source: dev.motion_source || 'nvr',
     onvif_port: dev.onvif_port || 80,
+    motion_roi: typeof dev.motion_roi === 'string' && dev.motion_roi.length === 144 ? dev.motion_roi : defaultRoi,
+    anti_interference: dev.anti_interference !== false,
+    trigger_on_interference: Boolean(dev.trigger_on_interference),
+    stream_resolution: dev.stream_resolution || 'original',
+    stream_fps: Number(dev.stream_fps || 0),
+    stream_quality: Math.max(1, Math.min(5, Number(dev.stream_quality || 3))),
     status: pathStatus ? (pathStatus.ready ? 'online' : 'offline') : (dev.status || 'online'),
     recording: rt.recording,
     motion_watching: rt.motion_watching,
@@ -310,8 +321,22 @@ async function handleRequest(req, res) {
           protocol: 'rtsp',
           rtsp_url_enc: store.encryptText(rtspUrl),
           record_mode: recordMode,
+          schedule_enabled: Boolean(body.schedule_enabled),
+          schedule: Array.isArray(body.schedule) && body.schedule.length === 7
+            ? body.schedule.map((r) => String(r).padEnd(24, 'm').slice(0, 24))
+            : Array(7).fill('m'.repeat(24)),
           motion_source: motionSource,
           onvif_port: onvifPort,
+          motion_roi: typeof body.motion_roi === 'string' && body.motion_roi.length === 144
+            ? body.motion_roi
+            : '1'.repeat(144),
+          anti_interference: body.anti_interference !== false,
+          trigger_on_interference: Boolean(body.trigger_on_interference),
+          stream_resolution: ['original', '1920x1080', '1280x720', '640x360'].includes(body.stream_resolution)
+            ? body.stream_resolution
+            : 'original',
+          stream_fps: Math.max(0, Math.min(30, parseInt(body.stream_fps || '0', 10) || 0)),
+          stream_quality: Math.max(1, Math.min(5, parseInt(body.stream_quality || '3', 10) || 3)),
           status: 'online',
           created_at: store.nowStr()
         };
@@ -348,6 +373,30 @@ async function handleRequest(req, res) {
           }
           if (body.onvif_port !== undefined) {
             dev.onvif_port = Math.max(1, Math.min(65535, parseInt(body.onvif_port, 10) || 80));
+          }
+          if (body.schedule_enabled !== undefined) {
+            dev.schedule_enabled = Boolean(body.schedule_enabled);
+          }
+          if (Array.isArray(body.schedule) && body.schedule.length === 7) {
+            dev.schedule = body.schedule.map((r) => String(r).padEnd(24, 'm').slice(0, 24));
+          }
+          if (typeof body.motion_roi === 'string' && body.motion_roi.length === 144) {
+            dev.motion_roi = body.motion_roi;
+          }
+          if (body.anti_interference !== undefined) {
+            dev.anti_interference = Boolean(body.anti_interference);
+          }
+          if (body.trigger_on_interference !== undefined) {
+            dev.trigger_on_interference = Boolean(body.trigger_on_interference);
+          }
+          if (['original', '1920x1080', '1280x720', '640x360'].includes(body.stream_resolution)) {
+            dev.stream_resolution = body.stream_resolution;
+          }
+          if (body.stream_fps !== undefined) {
+            dev.stream_fps = Math.max(0, Math.min(30, parseInt(body.stream_fps, 10) || 0));
+          }
+          if (body.stream_quality !== undefined) {
+            dev.stream_quality = Math.max(1, Math.min(5, parseInt(body.stream_quality, 10) || 3));
           }
           store.saveDb();
 
@@ -574,5 +623,6 @@ server.listen(config.port, '0.0.0.0', () => {
   console.log(`[FnCam NVR] 服务已启动: http://0.0.0.0:${config.port}`);
   console.log('[FnCam NVR] 默认管理员账号: admin / admin123（首次登录后请修改密码）');
   bootstrapDevices();
+  setInterval(() => recorder.tickSchedules(), 60 * 1000);
   setInterval(() => recorder.runStorageCleanup(), 10 * 60 * 1000);
 });
