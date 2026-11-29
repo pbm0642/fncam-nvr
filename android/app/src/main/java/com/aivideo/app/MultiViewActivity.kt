@@ -13,6 +13,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.WindowManager
 import android.widget.GridLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -62,9 +63,10 @@ class MultiViewActivity : AppCompatActivity() {
     private lateinit var timelineRuler: TimelineRulerView
     private lateinit var tvPageIndicator: TextView
     private lateinit var tvCurrentTime: TextView
-    private lateinit var btnPlayPause: TextView
+    private lateinit var btnPlayPause: ImageView
     private lateinit var btnSpeed: TextView
     private lateinit var btnLive: TextView
+    private lateinit var ivBottomAspect: ImageView
     private lateinit var tvDrawerUser: TextView
     private lateinit var tvDrawerHost: TextView
     private lateinit var llSavedServers: LinearLayout
@@ -139,6 +141,7 @@ class MultiViewActivity : AppCompatActivity() {
         btnPlayPause = findViewById(R.id.btnPlayPause)
         btnSpeed = findViewById(R.id.btnSpeed)
         btnLive = findViewById(R.id.btnLive)
+        ivBottomAspect = findViewById(R.id.ivBottomAspect)
         tvDrawerUser = findViewById(R.id.tvDrawerUser)
         tvDrawerHost = findViewById(R.id.tvDrawerHost)
         llSavedServers = findViewById(R.id.llSavedServers)
@@ -189,7 +192,7 @@ class MultiViewActivity : AppCompatActivity() {
 
         btnPlayPause.setOnClickListener {
             isPaused = !isPaused
-            btnPlayPause.text = if (isPaused) "▶" else "⏸"
+            btnPlayPause.setImageResource(if (isPaused) R.drawable.ic_ds_play else R.drawable.ic_ds_pause)
             slots.forEach { slot ->
                 if (isPaused) slot.player.pause() else slot.player.play()
             }
@@ -237,6 +240,25 @@ class MultiViewActivity : AppCompatActivity() {
             if (!timelineRuler.zoomOut()) {
                 Toast.makeText(this, "已是最小刻度", Toast.LENGTH_SHORT).show()
             }
+        }
+        findViewById<View>(R.id.btnBottomPlayback).setOnClickListener {
+            showRecordingsDialog(downloadMode = false)
+        }
+        ivBottomAspect.alpha = if (keepAspectRatio) 1.0f else 0.45f
+        findViewById<View>(R.id.btnBottomAspect).setOnClickListener {
+            keepAspectRatio = !keepAspectRatio
+            SessionPrefs.setKeepAspectRatio(this, keepAspectRatio)
+            ivBottomAspect.alpha = if (keepAspectRatio) 1.0f else 0.45f
+            val mode = if (keepAspectRatio) {
+                AspectRatioFrameLayout.RESIZE_MODE_FIT
+            } else {
+                AspectRatioFrameLayout.RESIZE_MODE_FILL
+            }
+            slots.forEach { it.playerView.resizeMode = mode }
+            Toast.makeText(this, if (keepAspectRatio) "已开启固定纵横比" else "已切换铺满画面", Toast.LENGTH_SHORT).show()
+        }
+        findViewById<View>(R.id.btnBottomEdit).setOnClickListener {
+            showEditLayoutDialog()
         }
     }
 
@@ -609,8 +631,8 @@ class MultiViewActivity : AppCompatActivity() {
     private fun switchToLive() {
         isLiveMode = true
         isPaused = false
-        btnPlayPause.text = "⏸"
-        btnLive.setBackgroundColor(Color.parseColor("#1E88E5"))
+        btnPlayPause.setImageResource(R.drawable.ic_ds_pause)
+        btnLive.setBackgroundResource(R.drawable.bg_ds_btn_live)
         currentEpochSec = System.currentTimeMillis() / 1000L
         timelineRuler.setCurrentEpochSec(currentEpochSec)
         updateTimeBubble(currentEpochSec)
@@ -620,8 +642,8 @@ class MultiViewActivity : AppCompatActivity() {
     private fun seekAllToEpoch(epochSec: Long) {
         isLiveMode = false
         isPaused = false
-        btnPlayPause.text = "⏸"
-        btnLive.setBackgroundColor(Color.parseColor("#4B5563"))
+        btnPlayPause.setImageResource(R.drawable.ic_ds_pause)
+        btnLive.setBackgroundResource(R.drawable.bg_ds_btn_live_off)
 
         val targetDate = synchronized(dateOnlyFormat) { dateOnlyFormat.format(Date(epochSec * 1000L)) }
         if (targetDate != selectedDate) {

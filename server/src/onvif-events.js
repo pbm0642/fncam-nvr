@@ -20,29 +20,6 @@ function parseRtspCredentials(rtspUrl) {
   }
 }
 
-function buildSecurityHeader(username, password) {
-  if (!username) return '';
-  const nonceBuf = crypto.randomBytes(16);
-  const created = new Date().toISOString();
-  const sha1 = crypto.createHash('sha1');
-  sha1.update(nonceBuf);
-  sha1.update(created, 'utf8');
-  sha1.update(password || '', 'utf8');
-  const digest = sha1.digest('base64');
-  const nonceB64 = nonceBuf.toString('base64');
-
-  return `<s:Header>
-    <Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
-      <UsernameToken>
-        <Username>${escapeXml(username)}</Username>
-        <Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">${digest}</Password>
-        <Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">${nonceB64}</Nonce>
-        <Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">${created}</Created>
-      </UsernameToken>
-    </Security>
-  </s:Header>`;
-}
-
 function escapeXml(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -52,13 +29,42 @@ function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
-function wrapSoap(headerXml, bodyXml, extraNs = '') {
+function buildHeader(username, password, action = '', toUrl = '') {
+  const wsa = action
+    ? `<wsa:Action s:mustUnderstand="1">${escapeXml(action)}</wsa:Action><wsa:To s:mustUnderstand="1">${escapeXml(toUrl)}</wsa:To>`
+    : '';
+
+  let sec = '';
+  if (username) {
+    const nonceBuf = crypto.randomBytes(16);
+    const created = new Date().toISOString();
+    const sha1 = crypto.createHash('sha1');
+    sha1.update(nonceBuf);
+    sha1.update(created, 'utf8');
+    sha1.update(password || '', 'utf8');
+    const digest = sha1.digest('base64');
+    const nonceB64 = nonceBuf.toString('base64');
+
+    sec = `<Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+      <UsernameToken>
+        <Username>${escapeXml(username)}</Username>
+        <Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">${digest}</Password>
+        <Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">${nonceB64}</Nonce>
+        <Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">${created}</Created>
+      </UsernameToken>
+    </Security>`;
+  }
+
+  return `<s:Header>${wsa}${sec}</s:Header>`;
+}
+
+function wrapSoap(headerXml, bodyXml) {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
             xmlns:tds="http://www.onvif.org/ver10/device/wsdl"
             xmlns:tev="http://www.onvif.org/ver10/events/wsdl"
             xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2"
-            xmlns:wsa="http://www.w3.org/2005/08/addressing" ${extraNs}>
+            xmlns:wsa="http://www.w3.org/2005/08/addressing">
   ${headerXml}
   <s:Body>${bodyXml}</s:Body>
 </s:Envelope>`;
@@ -77,9 +83,10 @@ async function soapPost(url, xml, timeoutMs = 15000) {
       signal: controller.signal
     });
     const text = await res.text();
-    return { ok: res.ok, status: res.status, text };
+    const hasFault = /<(?:[a-zA-Z0-9_-]+:)?Fault\b/i.test(text);
+    return { ok: res.ok && !hasFault, status: res.status, hasFault, text };
   } catch (err) {
-    return { ok: false, status: 0, text: err.message || 'network error' };
+    return { ok: false, status: 0, hasFault: false, text: err.message || 'network error' };
   } finally {
     clearTimeout(timer);
   }
@@ -92,21 +99,23 @@ function extractTag(xml, tagLocalName) {
 }
 
 function hasMotionTrue(xml) {
-  // Standard ONVIF CellMotionDetector / MotionAlarm:
-  // <tt:SimpleItem Name="IsMotion" Value="true"/> or Name="State" Value="true"
-  if (/SimpleItem[^>]*Name=["'](IsMotion|State|LogicalState)["'][^>]*Value=["'](true|1)["']/i.test(xml)) {
-    return true;
-  }
-  if (/SimpleItem[^>]*Value=["'](true|1)["'][^>]*Name=["'](IsMotion|State|LogicalState)["']/i.test(xml)) {
-    return true;
+  // Split per NotificationMessage so we only match motion-related topics when possible
+  const messages = xml.match(/<(?:[a-zA-Z0-9_-]+:)?NotificationMessage[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?NotificationMessage>/gi) || [xml];
+  for (const msg of messages) {
+    const isMotionTopic = /Motion|CellMotionDetector|VideoAnalytics|RuleEngine/i.test(msg);
+    if (!isMotionTopic) continue;
+    if (/SimpleItem[^>]*Name=["'](IsMotion|State|LogicalState|Active)["'][^>]*Value=["'](true|1)["']/i.test(msg)) {
+      return true;
+    }
+    if (/SimpleItem[^>]*Value=["'](true|1)["'][^>]*Name=["'](IsMotion|State|LogicalState|Active)["']/i.test(msg)) {
+      return true;
+    }
   }
   return false;
 }
 
 /**
- * 创建 ONVIF PullPoint 移动侦测监听器
- * @param {object} opts { rtspUrl, onvifPort, onMotion, onStatus }
- * @returns {{ stop: () => void }}
+ * 创建 ONVIF PullPoint 移动侦测监听器（完整兼容大华/乐橙 WS-Addressing 规范）
  */
 function createOnvifMotionWatcher(opts) {
   const creds = parseRtspCredentials(opts.rtspUrl);
@@ -126,7 +135,7 @@ function createOnvifMotionWatcher(opts) {
 
   const discoverEventUrl = async () => {
     const body = `<tds:GetCapabilities><tds:Category>Events</tds:Category></tds:GetCapabilities>`;
-    const xml = wrapSoap(buildSecurityHeader(creds.username, creds.password), body);
+    const xml = wrapSoap(buildHeader(creds.username, creds.password), body);
     const res = await soapPost(deviceServiceUrl, xml, 8000);
     if (res.ok) {
       const eventsBlock = res.text.match(/<(?:[a-zA-Z0-9_-]+:)?Events[^>]*>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?Events>/i);
@@ -139,22 +148,24 @@ function createOnvifMotionWatcher(opts) {
   };
 
   const subscribe = async (eventUrl) => {
+    const action = 'http://www.onvif.org/ver10/events/wsdl/EventPortType/CreatePullPointSubscriptionRequest';
     const body = `<tev:CreatePullPointSubscription><tev:InitialTerminationTime>PT10M</tev:InitialTerminationTime></tev:CreatePullPointSubscription>`;
-    const xml = wrapSoap(buildSecurityHeader(creds.username, creds.password), body);
+    const xml = wrapSoap(buildHeader(creds.username, creds.password, action, eventUrl), body);
     const res = await soapPost(eventUrl, xml, 10000);
     if (!res.ok) {
       throw new Error(`订阅失败 (HTTP ${res.status})`);
     }
     const addr = extractTag(res.text, 'Address');
     if (!addr) {
-      throw new Error('设备未返回 ONVIF 事件订阅地址（可能不支持 ONVIF 移动侦测）');
+      throw new Error('设备未返回 ONVIF 事件订阅地址');
     }
     return addr;
   };
 
   const pullOnce = async (subUrl) => {
+    const action = 'http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/PullMessagesRequest';
     const body = `<tev:PullMessages><tev:Timeout>PT10S</tev:Timeout><tev:MessageLimit>20</tev:MessageLimit></tev:PullMessages>`;
-    const xml = wrapSoap(buildSecurityHeader(creds.username, creds.password), body);
+    const xml = wrapSoap(buildHeader(creds.username, creds.password, action, subUrl), body);
     return soapPost(subUrl, xml, 16000);
   };
 
@@ -173,7 +184,6 @@ function createOnvifMotionWatcher(opts) {
           const res = await pullOnce(subUrl);
           if (stopped) break;
           if (!res.ok) {
-            // Subscription expired or network glitch -> re-subscribe
             break;
           }
           if (hasMotionTrue(res.text)) {
@@ -183,7 +193,7 @@ function createOnvifMotionWatcher(opts) {
       } catch (err) {
         const msg = err.message || 'ONVIF 事件订阅失败';
         setStatus('unsupported', msg);
-        await new Promise((r) => setTimeout(r, 15000));
+        await new Promise((r) => setTimeout(r, 12000));
       }
     }
   };

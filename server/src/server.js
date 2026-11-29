@@ -496,6 +496,9 @@ async function handleRequest(req, res) {
         if (body.motion_stop_delay !== undefined) {
           s.motion_stop_delay = Math.max(10, Math.min(600, Number(body.motion_stop_delay) || 20));
         }
+        if (body.pre_record_seconds !== undefined) {
+          s.pre_record_seconds = Math.max(0, Math.min(15, Number(body.pre_record_seconds) || 0));
+        }
         if (['copy', 'compress'].includes(body.record_quality)) {
           s.record_quality = body.record_quality;
         }

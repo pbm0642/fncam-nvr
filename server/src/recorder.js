@@ -1,4 +1,5 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const config = require('./config');
@@ -8,8 +9,15 @@ const { createOnvifMotionWatcher } = require('./onvif-events');
 
 // Per-camera runtime state
 const motionDetectors = new Map();   // deviceId -> { proc, onvifWatcher, motionSource, status, statusText, ... }
-const continuousWorkers = new Map(); // deviceId -> { proc, dir, startedAt, currentRecId }
+const preRecordBuffers = new Map();  // deviceId -> { proc, dir, stopped, restartTimer }
+const continuousWorkers = new Map(); // deviceId -> { proc, currentRecId, stopped, restartTimer }
 const activeRecProcs = new Map();    // recId -> { proc, filePath, deviceId, startedAtMs }
+
+function shmBaseDir() {
+  return fs.existsSync('/dev/shm')
+    ? path.join('/dev/shm', 'fncam_pre')
+    : path.join(os.tmpdir(), 'fncam_pre');
+}
 
 function safeKill(proc) {
   if (!proc || proc.killed) return;
@@ -24,7 +32,6 @@ function safeKill(proc) {
 }
 
 function getInputUrl(device) {
-  // Always read from MediaMTX local relay to avoid 403 concurrent limits on Imou/Dahua cameras
   return mediamtx.localRtspUrl(device.id);
 }
 
@@ -74,17 +81,152 @@ function buildEncodeArgs(quality) {
   return ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '64k'];
 }
 
+/**
+ * 内存环形预录缓存（/dev/shm），平时不写 NAS 硬盘，保留最近 ~16 秒 2s 切片
+ */
+function startPreRecordBuffer(device) {
+  stopPreRecordBuffer(device.id);
+  const dir = path.join(shmBaseDir(), `cam_${device.id}`);
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {}
+
+  const state = { proc: null, dir, stopped: false, restartTimer: null };
+  preRecordBuffers.set(device.id, state);
+
+  const launch = () => {
+    if (state.stopped) return;
+    const db = store.getDb();
+    const quality = db.settings.record_quality || 'copy';
+    const playlist = path.join(dir, 'ring.m3u8');
+    const segPattern = path.join(dir, 'pre_%05d.ts');
+
+    const args = [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-use_wallclock_as_timestamps', '1',
+      '-rtsp_transport', 'tcp',
+      '-i', getInputUrl(device),
+      '-map', '0:v:0', '-map', '0:a:0?',
+      ...buildEncodeArgs(quality),
+      '-f', 'hls',
+      '-hls_time', '2',
+      '-hls_list_size', '8',
+      '-hls_flags', 'delete_segments+omit_endlist',
+      '-hls_segment_filename', segPattern,
+      playlist
+    ];
+
+    const proc = spawn(config.ffmpegPath, args, { stdio: 'ignore' });
+    state.proc = proc;
+    proc.on('close', () => {
+      if (!state.stopped) {
+        state.restartTimer = setTimeout(launch, 5000);
+      }
+    });
+    proc.on('error', () => {
+      if (!state.stopped) {
+        state.restartTimer = setTimeout(launch, 8000);
+      }
+    });
+  };
+
+  launch();
+}
+
+function stopPreRecordBuffer(deviceId) {
+  const state = preRecordBuffers.get(deviceId);
+  if (!state) return;
+  state.stopped = true;
+  if (state.restartTimer) clearTimeout(state.restartTimer);
+  safeKill(state.proc);
+  preRecordBuffers.delete(deviceId);
+  try { fs.rmSync(state.dir, { recursive: true, force: true }); } catch {}
+}
+
+function snapshotPreRollSegments(deviceId, preSec, workDir) {
+  if (preSec <= 0) return [];
+  const state = preRecordBuffers.get(deviceId);
+  if (!state || !fs.existsSync(state.dir)) return [];
+
+  const maxSegments = Math.max(1, Math.ceil(preSec / 2));
+  try {
+    const files = fs.readdirSync(state.dir)
+      .filter((f) => f.endsWith('.ts'))
+      .map((f) => {
+        const full = path.join(state.dir, f);
+        const st = fs.statSync(full);
+        return { name: f, full, mtimeMs: st.mtimeMs, size: st.size };
+      })
+      .filter((f) => f.size > 2048)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+    // Exclude the newest segment if still being written when multiple exist
+    const completed = files.length > 1 ? files.slice(0, -1) : files;
+    const picked = completed.slice(-maxSegments);
+    const copied = [];
+    picked.forEach((f, idx) => {
+      const dst = path.join(workDir, `pre_${String(idx).padStart(3, '0')}.ts`);
+      try {
+        fs.copyFileSync(f.full, dst);
+        copied.push(dst);
+      } catch {}
+    });
+    return copied;
+  } catch {
+    return [];
+  }
+}
+
+function stitchSegmentsToMp4(tsFiles, outputMp4) {
+  return new Promise((resolve) => {
+    const valid = tsFiles.filter((f) => fs.existsSync(f) && fs.statSync(f).size > 1024);
+    if (valid.length === 0) return resolve(false);
+
+    const listPath = outputMp4 + '.concat.txt';
+    const content = valid.map((f) => `file '${f.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n');
+    fs.writeFileSync(listPath, content, 'utf8');
+
+    const args = [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-f', 'concat', '-safe', '0',
+      '-i', listPath,
+      '-c', 'copy',
+      '-movflags', '+faststart',
+      outputMp4
+    ];
+    const p = spawn(config.ffmpegPath, args, { stdio: 'ignore' });
+    p.on('close', (code) => {
+      try { fs.unlinkSync(listPath); } catch {}
+      resolve(code === 0 && fs.existsSync(outputMp4) && fs.statSync(outputMp4).size > 1024);
+    });
+    p.on('error', () => {
+      try { fs.unlinkSync(listPath); } catch {}
+      resolve(false);
+    });
+  });
+}
+
 function startMotionRecording(device) {
   const db = store.getDb();
   const quality = db.settings.record_quality || 'copy';
+  const preSec = Math.max(0, Math.min(15, Number(db.settings.pre_record_seconds ?? 5)));
   const dateDir = store.nowStr().slice(0, 10);
   const dir = path.join(config.recordingsDir, `cam_${device.id}`, dateDir);
   fs.mkdirSync(dir, { recursive: true });
 
-  const startMs = Date.now();
-  const ts = store.nowStr(new Date(startMs)).replace(/[: ]/g, '-');
+  const workDir = path.join(shmBaseDir(), `job_${device.id}_${Date.now()}`);
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const preFiles = snapshotPreRollSegments(device.id, preSec, workDir);
+  const actualPreSec = preFiles.length * 2;
+  const triggerMs = Date.now();
+  const effectiveStartMs = triggerMs - actualPreSec * 1000;
+
+  const ts = store.nowStr(new Date(effectiveStartMs)).replace(/[: ]/g, '-');
   const fileName = `motion_${ts}.mp4`;
-  const filePath = path.join(dir, fileName);
+  const finalMp4Path = path.join(dir, fileName);
+  const postTsPath = path.join(workDir, 'post.ts');
 
   const recId = store.allocId('recordings');
   const rec = {
@@ -94,10 +236,10 @@ function startMotionRecording(device) {
     name: `${device.name} 移动侦测录像`,
     type: 'motion',
     status: 'recording',
-    file_path: filePath,
+    file_path: finalMp4Path,
     duration: 0,
     size: 0,
-    started_at: store.nowStr(new Date(startMs)),
+    started_at: store.nowStr(new Date(effectiveStartMs)),
     ended_at: ''
   };
   db.recordings.push(rec);
@@ -110,24 +252,27 @@ function startMotionRecording(device) {
     '-i', getInputUrl(device),
     '-map', '0:v:0', '-map', '0:a:0?',
     ...buildEncodeArgs(quality),
-    '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
-    filePath
+    '-f', 'mpegts',
+    postTsPath
   ];
 
   const proc = spawn(config.ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-  activeRecProcs.set(recId, { proc, filePath, deviceId: device.id, startedAtMs: startMs });
+  activeRecProcs.set(recId, { proc, filePath: finalMp4Path, deviceId: device.id, startedAtMs: effectiveStartMs });
 
-  proc.on('close', () => {
+  const finish = async () => {
     activeRecProcs.delete(recId);
-    finalizeRecording(recId, filePath, startMs);
-  });
+    await stitchSegmentsToMp4([...preFiles, postTsPath], finalMp4Path);
+    try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+    finalizeRecording(recId, finalMp4Path, effectiveStartMs);
+  };
+
+  proc.on('close', () => { finish(); });
   proc.on('error', (err) => {
     console.error(`[recorder] motion rec error cam_${device.id}:`, err.message);
-    activeRecProcs.delete(recId);
-    finalizeRecording(recId, filePath, startMs);
+    finish();
   });
 
-  console.log(`[recorder] 移动侦测开始录像: ${device.name} -> ${fileName}`);
+  console.log(`[recorder] 移动侦测开始录像: ${device.name} (含预录 ${actualPreSec}s) -> ${fileName}`);
   return recId;
 }
 
@@ -159,9 +304,6 @@ function finalizeRecording(recId, filePath, startMs) {
   console.log(`[recorder] 录像完成 #${recId}: ${rec.duration}s (${store.formatSize(size)})`);
 }
 
-/**
- * 统一触发移动侦测录像与事件记录（供 NAS 本机算法 与 摄像机 ONVIF 事件 共用）
- */
 function triggerMotionHit(device, state, detailText) {
   const db = store.getDb();
   const stopDelayMs = Math.max(10, Number(db.settings.motion_stop_delay || 20)) * 1000;
@@ -173,12 +315,10 @@ function triggerMotionHit(device, state, detailText) {
     state.stopTimer = null;
   }
 
-  // Start recording if not already recording
   if (!state.activeRecId || !activeRecProcs.has(state.activeRecId)) {
     state.activeRecId = startMotionRecording(device);
   }
 
-  // Record motion event (at most 1 event every 15s per camera to avoid spam)
   if (now - state.lastEventMs >= 15000) {
     state.lastEventMs = now;
     captureSnapshot(device).then((snapUrl) => {
@@ -201,7 +341,6 @@ function triggerMotionHit(device, state, detailText) {
     });
   }
 
-  // Schedule auto-stop after silence
   state.stopTimer = setTimeout(() => {
     if (state.activeRecId) {
       stopRecordingById(state.activeRecId);
@@ -211,11 +350,11 @@ function triggerMotionHit(device, state, detailText) {
   }, stopDelayMs);
 }
 
-/**
- * 移动侦测引擎：支持 'onvif'（摄像机内置 ONVIF 事件）或 'nvr'（NAS 本机 160x90 灰度对比）
- */
 function startMotionDetector(device) {
   stopMotionDetector(device.id);
+
+  // Start lightweight RAM pre-record ring buffer
+  startPreRecordBuffer(device);
 
   const motionSource = device.motion_source === 'onvif' ? 'onvif' : 'nvr';
   const state = {
@@ -320,6 +459,7 @@ function analyzeFrame(device, state, frame) {
 }
 
 function stopMotionDetector(deviceId) {
+  stopPreRecordBuffer(deviceId);
   const state = motionDetectors.get(deviceId);
   if (!state) return;
   state.stopped = true;
@@ -331,9 +471,6 @@ function stopMotionDetector(deviceId) {
   motionDetectors.delete(deviceId);
 }
 
-/**
- * 24小时连续分段录像引擎（每 5 分钟保存一个标准 MP4）
- */
 function startContinuousRecorder(device) {
   stopContinuousRecorder(device.id);
 
@@ -437,9 +574,6 @@ function stopAllForDevice(deviceId) {
   stopContinuousRecorder(deviceId);
 }
 
-/**
- * 定时循环清理：同时支持“按保留天数”与“按最大容量 GB”防爆盘
- */
 function runStorageCleanup() {
   const db = store.getDb();
   const keepDays = Number(db.settings.keep_days || 0);
@@ -447,7 +581,6 @@ function runStorageCleanup() {
   const nowMs = Date.now();
   let removed = 0;
 
-  // 1. Delete expired recordings by keep_days
   if (keepDays > 0) {
     const cutoff = nowMs - keepDays * 86400 * 1000;
     const kept = [];
@@ -463,7 +596,6 @@ function runStorageCleanup() {
     db.recordings = kept;
   }
 
-  // 2. Delete oldest recordings if total size exceeds max_storage_gb
   if (maxBytes > 0) {
     let total = db.recordings.reduce((sum, r) => sum + (Number(r.size) || 0), 0);
     if (total > maxBytes) {

@@ -120,7 +120,8 @@ function defaultDb() {
     settings: {
       motion_sensitivity: 12,      // 1-100, 越小越灵敏（默认 12 表示约 1.2% 像素发生明显变化触发）
       motion_stop_delay: 20,       // 画面静止多少秒后停止移动侦测录像
-      record_quality: 'copy',      // 'copy' 原画直存 | 'compress' 压缩省空间 (H.264 15fps 1000k)
+      pre_record_seconds: 5,       // 事件前预录秒数（0-15 秒，内存环形缓存）
+      record_quality: 'copy',      // 'copy' 原画直存 | 'compress' 压缩省空间 (H.264 15fps 900k)
       segment_seconds: 300,        // 连续录像单段时长（秒）
       keep_days: 7,                // 录像保留天数（0=不按天清理）
       max_storage_gb: 50           // 最大占用空间 GB（0=不按容量清理）

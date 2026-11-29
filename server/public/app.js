@@ -227,6 +227,7 @@ async function loadSettings() {
   const s = await api('/api/v1/settings');
   $('setSensitivity').value = s.motion_sensitivity;
   $('setStopDelay').value = s.motion_stop_delay;
+  $('setPreRecord').value = s.pre_record_seconds !== undefined ? s.pre_record_seconds : 5;
   $('setQuality').value = s.record_quality;
   $('setKeepDays').value = s.keep_days;
   $('setMaxGb').value = s.max_storage_gb;
@@ -281,6 +282,7 @@ $('btnSaveSettings').onclick = async () => {
       body: JSON.stringify({
         motion_sensitivity: Number($('setSensitivity').value),
         motion_stop_delay: Number($('setStopDelay').value),
+        pre_record_seconds: Number($('setPreRecord').value),
         record_quality: $('setQuality').value,
         keep_days: Number($('setKeepDays').value),
         max_storage_gb: Number($('setMaxGb').value)
