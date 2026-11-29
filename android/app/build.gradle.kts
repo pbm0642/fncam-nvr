@@ -11,8 +11,21 @@ android {
         applicationId = "com.fncam.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "2.1.0"
+    }
+
+    signingConfigs {
+        val ksFile = file("fncam-signing.p12")
+        if (ksFile.exists()) {
+            getByName("debug") {
+                storeFile = ksFile
+                storeType = "PKCS12"
+                storePassword = System.getenv("FNCAM_STORE_PASSWORD") ?: "fncam2026"
+                keyAlias = System.getenv("FNCAM_KEY_ALIAS") ?: "fncam"
+                keyPassword = System.getenv("FNCAM_KEY_PASSWORD") ?: "fncam2026"
+            }
+        }
     }
 
     buildTypes {

@@ -29,7 +29,8 @@
             android:name=".MultiViewActivity"
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
             android:exported="false"
-            android:hardwareAccelerated="true" />
+            android:hardwareAccelerated="true"
+            android:supportsPictureInPicture="true" />
 
         <activity
             android:name=".WebViewerActivity"

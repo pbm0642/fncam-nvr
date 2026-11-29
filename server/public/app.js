@@ -1,7 +1,24 @@
-let token = localStorage.getItem('fncam_token') || '';
+// 登录态仅存 sessionStorage（关闭浏览器即自动清除），同时清理所有历史 Cookie 与旧持久化 token
+function clearAllCookies() {
+  try {
+    document.cookie.split(';').forEach((c) => {
+      const name = c.split('=')[0].trim();
+      if (name) {
+        document.cookie = `${name}=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/`;
+      }
+    });
+  } catch {}
+}
+clearAllCookies();
+localStorage.removeItem('fncam_token');
+
+let token = sessionStorage.getItem('fncam_session_token') || '';
 let devicesCache = [];
 let editingDeviceId = null;
 const hlsInstances = [];
+
+let liveLayoutSize = 2;
+let livePage = 0;
 
 const $ = (id) => document.getElementById(id);
 
@@ -29,6 +46,17 @@ function formatHmSec(sec) {
   return `${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+function loadRememberedCredentials() {
+  try {
+    const raw = localStorage.getItem('fncam_saved_cred');
+    if (!raw) return;
+    const cred = JSON.parse(raw);
+    if (cred.username) $('loginUser').value = cred.username;
+    if (cred.password) $('loginPass').value = cred.password;
+    $('loginRememberPwd').checked = true;
+  } catch {}
+}
+
 async function api(path, options = {}) {
   const headers = Object.assign({ 'Content-Type': 'application/json' }, options.headers || {});
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -44,8 +72,11 @@ async function api(path, options = {}) {
 
 function logout() {
   token = '';
+  sessionStorage.removeItem('fncam_session_token');
   localStorage.removeItem('fncam_token');
+  clearAllCookies();
   destroyHls();
+  stopAllPbSlots();
   $('appView').classList.add('hidden');
   $('loginView').classList.remove('hidden');
 }
@@ -58,16 +89,21 @@ function destroyHls() {
 
 async function doLogin() {
   $('loginErr').textContent = '';
+  const username = $('loginUser').value.trim();
+  const password = $('loginPass').value;
+  const rememberPwd = $('loginRememberPwd').checked;
   try {
     const data = await api('/api/v1/auth/login', {
       method: 'POST',
-      body: JSON.stringify({
-        username: $('loginUser').value.trim(),
-        password: $('loginPass').value
-      })
+      body: JSON.stringify({ username, password })
     });
     token = data.token;
-    localStorage.setItem('fncam_token', token);
+    sessionStorage.setItem('fncam_session_token', token);
+    if (rememberPwd) {
+      localStorage.setItem('fncam_saved_cred', JSON.stringify({ username, password }));
+    } else {
+      localStorage.removeItem('fncam_saved_cred');
+    }
     $('currentUser').textContent = data.user.username;
     $('loginView').classList.add('hidden');
     $('appView').classList.remove('hidden');
@@ -105,12 +141,22 @@ async function loadDevices() {
 function renderLiveGrid() {
   destroyHls();
   const grid = $('liveGrid');
+  grid.className = `live-grid grid-${liveLayoutSize}`;
+
   if (!devicesCache.length) {
+    $('livePageLabel').textContent = '1 / 1';
     grid.innerHTML = '<div class="card">暂无摄像机，请点击左侧「摄像机管理」添加您的乐橙/RTSP 摄像机。</div>';
     return;
   }
+
+  const totalPages = Math.max(1, Math.ceil(devicesCache.length / liveLayoutSize));
+  if (livePage >= totalPages) livePage = 0;
+  $('livePageLabel').textContent = `${livePage + 1} / ${totalPages}`;
+
+  const slice = devicesCache.slice(livePage * liveLayoutSize, (livePage + 1) * liveLayoutSize);
   grid.innerHTML = '';
-  devicesCache.forEach((dev) => {
+
+  slice.forEach((dev) => {
     const card = document.createElement('div');
     card.className = 'cam-card';
     const mode = dev.effective_mode || dev.record_mode;
@@ -321,17 +367,21 @@ window.deleteDevice = async function (id) {
 };
 
 // ============================================================
-// 仿群晖 DS cam Web 端交互式时间轴回放（9 档平滑缩放 + 鼠标拖拽）
+// 仿群晖 DS cam Web 端多画面同步时间轴回放（不自动播放 + 平滑滑动）
 // ============================================================
 const WT_MAJOR_STEPS = [1, 3, 5, 10, 30, 60, 120, 240, 480];
 let wtZoomIdx = 4; // 默认 30 分钟
 let wtAnimMajorMin = 30;
 let wtZoomAnimId = null;
+let wtSlideAnimId = null;
 
+let pbLayoutSize = 2;
+let pbPage = 0;
+let pbSlots = []; // { device, video, overlay, currentRec }
 let pbRecordings = [];
 let pbEvents = [];
 let pbCurrentSec = Math.floor(Date.now() / 1000);
-let pbActiveRec = null;
+let pbIsPlaying = false;
 let wtDragging = false;
 let wtLastX = 0;
 let wtSpeed = 1.0;
@@ -357,6 +407,31 @@ function wtAnimateZoom(targetMin) {
   wtZoomAnimId = requestAnimationFrame(step);
 }
 
+function wtAnimateToEpoch(targetSec, thenPlay = true) {
+  if (wtSlideAnimId) cancelAnimationFrame(wtSlideAnimId);
+  const startSec = pbCurrentSec;
+  const startTs = performance.now();
+  const duration = 320;
+
+  if (thenPlay) {
+    seekAllPbSlotsToEpoch(targetSec, true);
+  }
+
+  const step = (now) => {
+    const t = Math.min(1, (now - startTs) / duration);
+    const eased = 1 - Math.pow(1 - t, 3);
+    pbCurrentSec = Math.round(startSec + (targetSec - startSec) * eased);
+    drawWebTimeline();
+    if (t < 1) {
+      wtSlideAnimId = requestAnimationFrame(step);
+    } else {
+      pbCurrentSec = targetSec;
+      drawWebTimeline();
+    }
+  };
+  wtSlideAnimId = requestAnimationFrame(step);
+}
+
 function wtZoomIn() {
   if (wtZoomIdx > 0) {
     wtZoomIdx--;
@@ -373,6 +448,175 @@ function wtZoomOut() {
 
 function wtSecondsPerPixel(canvasWidth) {
   return (wtAnimMajorMin * 3.2 * 60) / Math.max(1, canvasWidth);
+}
+
+function stopAllPbSlots() {
+  pbIsPlaying = false;
+  pbSlots.forEach((s) => {
+    try {
+      s.video.pause();
+      s.video.removeAttribute('src');
+      s.video.load();
+    } catch {}
+    s.video.classList.add('hidden-video');
+    s.overlay.classList.remove('hidden');
+    s.currentRec = null;
+  });
+  if ($('wtPlayPause')) $('wtPlayPause').textContent = '▶ 播放';
+}
+
+function rebuildPlaybackGrid() {
+  stopAllPbSlots();
+  const grid = $('playbackGrid');
+  grid.className = `pb-grid grid-${pbLayoutSize}`;
+  grid.innerHTML = '';
+  pbSlots = [];
+
+  const filterDevId = Number($('recDevice').value || 0);
+  const targetDevs = filterDevId
+    ? devicesCache.filter((d) => d.id === filterDevId)
+    : devicesCache;
+
+  if (!targetDevs.length) {
+    $('pbPageLabel').textContent = '1 / 1';
+    grid.innerHTML = '<div style="padding:40px;text-align:center;color:#94a3b8;">暂无摄像机</div>';
+    return;
+  }
+
+  const totalPages = Math.max(1, Math.ceil(targetDevs.length / pbLayoutSize));
+  if (pbPage >= totalPages) pbPage = 0;
+  $('pbPageLabel').textContent = `${pbPage + 1} / ${totalPages}`;
+
+  const visibleDevs = targetDevs.slice(pbPage * pbLayoutSize, (pbPage + 1) * pbLayoutSize);
+  visibleDevs.forEach((dev) => {
+    const cell = document.createElement('div');
+    cell.className = 'pb-cell';
+    cell.innerHTML = `
+      <div class="pb-cell-head">
+        <span>${dev.name}</span>
+        <span class="pb-cell-status" style="color:#94a3b8;">待命</span>
+      </div>
+      <div class="pb-cell-stage">
+        <video class="hidden-video" playsinline></video>
+        <div class="pb-empty-overlay">拖动时间轴或点击录像开始回放</div>
+      </div>
+    `;
+    grid.appendChild(cell);
+
+    const video = cell.querySelector('video');
+    const overlay = cell.querySelector('.pb-empty-overlay');
+    const statusEl = cell.querySelector('.pb-cell-status');
+    const slot = { device: dev, video, overlay, statusEl, currentRec: null };
+
+    video.addEventListener('timeupdate', () => {
+      if (!wtDragging && pbIsPlaying && slot.currentRec && !video.paused) {
+        // Drive timeline from the first actively playing slot
+        const primary = pbSlots.find((s) => s.currentRec && !s.video.paused);
+        if (primary === slot) {
+          pbCurrentSec = Math.floor(slot.currentRec._startSec + video.currentTime);
+          drawWebTimeline();
+        }
+      }
+    });
+
+    video.addEventListener('ended', () => {
+      if (!slot.currentRec) return;
+      const next = pbRecordings.find(
+        (r) => r.device_id === dev.id && r._startSec >= slot.currentRec._endSec - 2 && r.id !== slot.currentRec.id
+      );
+      if (next) {
+        seekSinglePbSlot(slot, next._startSec, true);
+      } else {
+        setSlotNoRecording(slot, '该时段无录像');
+      }
+    });
+
+    pbSlots.push(slot);
+  });
+}
+
+function setSlotNoRecording(slot, text) {
+  slot.currentRec = null;
+  try {
+    slot.video.pause();
+    slot.video.removeAttribute('src');
+    slot.video.load();
+  } catch {}
+  slot.video.classList.add('hidden-video');
+  slot.overlay.textContent = text;
+  slot.overlay.classList.remove('hidden');
+  slot.statusEl.textContent = '无录像';
+}
+
+function seekSinglePbSlot(slot, epochSec, autoPlay) {
+  const rec = pbRecordings.find(
+    (r) => r.device_id === slot.device.id && epochSec >= r._startSec && epochSec <= r._endSec
+  ) || pbRecordings.find(
+    (r) => r.device_id === slot.device.id && r._startSec >= epochSec && r._startSec - epochSec <= 30
+  );
+
+  if (!rec) {
+    setSlotNoRecording(slot, '该时段无录像');
+    return null;
+  }
+
+  const offsetSec = Math.max(0, epochSec - rec._startSec);
+  const srcUrl = `${rec.file_url}?token=${encodeURIComponent(token)}`;
+  slot.video.classList.remove('hidden-video');
+  slot.overlay.classList.add('hidden');
+  slot.statusEl.textContent = `${rec.started_at.slice(11)} · ${rec.size_text}`;
+
+  if (slot.currentRec && slot.currentRec.id === rec.id && slot.video.src) {
+    slot.video.currentTime = offsetSec;
+    slot.video.playbackRate = wtSpeed;
+    if (autoPlay) slot.video.play().catch(() => {});
+  } else {
+    slot.currentRec = rec;
+    slot.video.src = srcUrl;
+    slot.video.onloadedmetadata = () => {
+      slot.video.currentTime = Math.min(offsetSec, Math.max(0, (slot.video.duration || offsetSec) - 0.5));
+      slot.video.playbackRate = wtSpeed;
+      if (autoPlay) slot.video.play().catch(() => {});
+    };
+  }
+  return rec;
+}
+
+function seekAllPbSlotsToEpoch(epochSec, autoPlay = true) {
+  pbCurrentSec = epochSec;
+  pbIsPlaying = autoPlay;
+  $('wtPlayPause').textContent = autoPlay ? '⏸ 暂停' : '▶ 播放';
+
+  let firstRec = null;
+  pbSlots.forEach((slot) => {
+    const rec = seekSinglePbSlot(slot, epochSec, autoPlay);
+    if (!firstRec && rec) firstRec = rec;
+  });
+
+  const dl = $('btnDownloadCurrent');
+  if (firstRec) {
+    dl.href = `${firstRec.file_url}?token=${encodeURIComponent(token)}`;
+    dl.classList.remove('hidden');
+    highlightRecItem(firstRec.id);
+    $('playbackMeta').textContent = `同步回放中 · ${formatTimeSec(epochSec)} (${firstRec.device_name})`;
+  } else {
+    dl.classList.add('hidden');
+    highlightRecItem(null);
+    $('playbackMeta').textContent = `${formatTimeSec(epochSec)} · 当前所有画面在该时段均无录像`;
+  }
+  drawWebTimeline();
+}
+
+function visiblePbRecordings() {
+  const ids = new Set(pbSlots.map((s) => s.device.id));
+  if (!ids.size) return pbRecordings;
+  return pbRecordings.filter((r) => ids.has(r.device_id));
+}
+
+function visiblePbEvents() {
+  const ids = new Set(pbSlots.map((s) => s.device.id));
+  if (!ids.size) return pbEvents;
+  return pbEvents.filter((e) => ids.has(e.device_id));
 }
 
 function drawWebTimeline() {
@@ -399,7 +643,6 @@ function drawWebTimeline() {
   ctx.fillStyle = '#2a2e35';
   ctx.fillRect(0, trackTop, w, trackBottom - trackTop);
 
-  // Diagonal hatch pattern
   ctx.save();
   ctx.beginPath();
   ctx.rect(0, trackTop, w, trackBottom - trackTop);
@@ -419,8 +662,7 @@ function drawWebTimeline() {
   const leftSec = pbCurrentSec - cx * spp;
   const rightSec = pbCurrentSec + cx * spp;
 
-  // Draw recording bars
-  for (const rec of pbRecordings) {
+  for (const rec of visiblePbRecordings()) {
     if (rec._endSec < leftSec || rec._startSec > rightSec) continue;
     const sx = Math.max(0, cx + (rec._startSec - pbCurrentSec) / spp);
     const ex = Math.min(w, Math.max(sx + 4, cx + (rec._endSec - pbCurrentSec) / spp));
@@ -428,15 +670,13 @@ function drawWebTimeline() {
     ctx.fillRect(sx, trackTop, ex - sx, trackBottom - trackTop);
   }
 
-  // Draw event markers
   ctx.fillStyle = '#f59e0b';
-  for (const ev of pbEvents) {
+  for (const ev of visiblePbEvents()) {
     if (ev._sec < leftSec || ev._sec > rightSec) continue;
     const ex = cx + (ev._sec - pbCurrentSec) / spp;
     ctx.fillRect(ex - 2, trackTop, 4, 7);
   }
 
-  // Ticks & labels
   const majorMin = WT_MAJOR_STEPS[wtZoomIdx];
   const majorStep = majorMin * 60;
   const subDiv = majorMin === 1 ? 4 : (majorMin === 3 || majorMin === 30 ? 3 : 4);
@@ -461,7 +701,6 @@ function drawWebTimeline() {
     }
   }
 
-  // White center needle
   ctx.strokeStyle = '#ffffff';
   ctx.lineWidth = 2.5;
   ctx.beginPath();
@@ -473,47 +712,6 @@ function drawWebTimeline() {
   $('wtTimeBubble').textContent = formatTimeSec(pbCurrentSec);
 }
 
-function seekWebToEpoch(epochSec) {
-  pbCurrentSec = epochSec;
-  drawWebTimeline();
-
-  const rec = pbRecordings.find((r) => epochSec >= r._startSec && epochSec <= r._endSec)
-    || pbRecordings.find((r) => r._startSec >= epochSec && r._startSec - epochSec <= 30);
-
-  const video = $('playbackVideo');
-  const dl = $('btnDownloadCurrent');
-
-  if (!rec) {
-    pbActiveRec = null;
-    video.pause();
-    dl.classList.add('hidden');
-    $('playbackMeta').textContent = `${formatTimeSec(epochSec)} · 该时段无录像`;
-    highlightRecItem(null);
-    return;
-  }
-
-  const offsetSec = Math.max(0, epochSec - rec._startSec);
-  const srcUrl = `${rec.file_url}?token=${encodeURIComponent(token)}`;
-  dl.href = srcUrl;
-  dl.classList.remove('hidden');
-  highlightRecItem(rec.id);
-
-  if (pbActiveRec && pbActiveRec.id === rec.id && video.src) {
-    video.currentTime = offsetSec;
-    video.playbackRate = wtSpeed;
-    video.play().catch(() => {});
-  } else {
-    pbActiveRec = rec;
-    video.src = srcUrl;
-    video.onloadedmetadata = () => {
-      video.currentTime = Math.min(offsetSec, Math.max(0, (video.duration || offsetSec) - 0.5));
-      video.playbackRate = wtSpeed;
-      video.play().catch(() => {});
-    };
-  }
-  $('playbackMeta').textContent = `正在回放：${rec.device_name} · ${rec.started_at} (${rec.type === 'motion' ? '移动侦测' : '连续录像'} · ${rec.size_text})`;
-}
-
 function highlightRecItem(id) {
   document.querySelectorAll('.rec-item').forEach((el) => {
     el.classList.toggle('active', Number(el.dataset.recId) === id);
@@ -523,6 +721,8 @@ function highlightRecItem(id) {
 async function loadRecordings() {
   const date = $('recDate').value;
   const devId = $('recDevice').value;
+  rebuildPlaybackGrid();
+
   const [recs, evData] = await Promise.all([
     api(`/api/v1/recordings?date=${encodeURIComponent(date)}&device_id=${devId}`),
     api(`/api/v1/events?date=${encodeURIComponent(date)}&device_id=${devId}`)
@@ -554,20 +754,25 @@ async function loadRecordings() {
     </div>
   `).join('');
 
+  // 进入回放界面默认不自动播放：只将时间轴指针停在最新录像处待命
   const latest = pbRecordings[pbRecordings.length - 1];
   if (latest) {
-    seekWebToEpoch(latest._startSec);
+    pbCurrentSec = latest._startSec;
   }
+  $('btnDownloadCurrent').classList.add('hidden');
+  $('playbackMeta').textContent = `已加载 ${pbRecordings.length} 条录像，拖动时间轴或点击右侧录像开始播放`;
+  drawWebTimeline();
 }
 
 window.jumpRecById = function (id) {
   const rec = pbRecordings.find((r) => r.id === id);
-  if (rec) seekWebToEpoch(rec._startSec);
+  if (rec) wtAnimateToEpoch(rec._startSec, true);
 };
 
 // Timeline canvas mouse drag + wheel zoom
 const wtCanvas = $('webTimelineCanvas');
 wtCanvas.addEventListener('mousedown', (e) => {
+  if (wtSlideAnimId) cancelAnimationFrame(wtSlideAnimId);
   wtDragging = true;
   wtLastX = e.clientX;
 });
@@ -582,7 +787,7 @@ window.addEventListener('mousemove', (e) => {
 window.addEventListener('mouseup', () => {
   if (!wtDragging) return;
   wtDragging = false;
-  seekWebToEpoch(pbCurrentSec);
+  seekAllPbSlotsToEpoch(pbCurrentSec, true);
 });
 wtCanvas.addEventListener('wheel', (e) => {
   e.preventDefault();
@@ -590,47 +795,83 @@ wtCanvas.addEventListener('wheel', (e) => {
   else wtZoomOut();
 }, { passive: false });
 
-$('playbackVideo').addEventListener('timeupdate', () => {
-  const v = $('playbackVideo');
-  if (!wtDragging && pbActiveRec && !v.paused) {
-    pbCurrentSec = Math.floor(pbActiveRec._startSec + v.currentTime);
-    drawWebTimeline();
-  }
-});
-$('playbackVideo').addEventListener('ended', () => {
-  if (!pbActiveRec) return;
-  const next = pbRecordings.find((r) => r.device_id === pbActiveRec.device_id && r._startSec >= pbActiveRec._endSec - 2 && r.id !== pbActiveRec.id);
-  if (next) seekWebToEpoch(next._startSec);
-});
-
 $('wtPlayPause').onclick = () => {
-  const v = $('playbackVideo');
-  if (v.paused) { v.play().catch(() => {}); $('wtPlayPause').textContent = '⏸ 暂停'; }
-  else { v.pause(); $('wtPlayPause').textContent = '▶ 播放'; }
+  if (!pbSlots.some((s) => s.currentRec)) {
+    seekAllPbSlotsToEpoch(pbCurrentSec, true);
+    return;
+  }
+  pbIsPlaying = !pbIsPlaying;
+  pbSlots.forEach((s) => {
+    if (s.currentRec) {
+      if (pbIsPlaying) s.video.play().catch(() => {});
+      else s.video.pause();
+    }
+  });
+  $('wtPlayPause').textContent = pbIsPlaying ? '⏸ 暂停' : '▶ 播放';
 };
-$('wtSpeed').onclick = () => {
-  wtSpeed = wtSpeed === 1.0 ? 2.0 : (wtSpeed === 2.0 ? 4.0 : (wtSpeed === 4.0 ? 0.5 : 1.0));
-  $('wtSpeed').textContent = `${wtSpeed}x`;
-  $('playbackVideo').playbackRate = wtSpeed;
+$('wtSpeedSelect').onchange = () => {
+  wtSpeed = Number($('wtSpeedSelect').value) || 1.0;
+  pbSlots.forEach((s) => { s.video.playbackRate = wtSpeed; });
 };
 $('wtLatest').onclick = () => {
-  if (pbRecordings.length) seekWebToEpoch(pbRecordings[pbRecordings.length - 1]._startSec);
+  const vis = visiblePbRecordings();
+  if (vis.length) wtAnimateToEpoch(vis[vis.length - 1]._startSec, true);
 };
 $('wtPrevEvent').onclick = () => {
-  const prev = [...pbEvents].reverse().find((ev) => ev._sec < pbCurrentSec - 2);
-  if (prev) seekWebToEpoch(prev._sec);
+  const prev = [...visiblePbEvents()].reverse().find((ev) => ev._sec < pbCurrentSec - 2);
+  if (prev) wtAnimateToEpoch(prev._sec, true);
   else alert('没有更早的事件了');
 };
 $('wtNextEvent').onclick = () => {
-  const next = pbEvents.find((ev) => ev._sec > pbCurrentSec + 2);
-  if (next) seekWebToEpoch(next._sec);
+  const next = visiblePbEvents().find((ev) => ev._sec > pbCurrentSec + 2);
+  if (next) wtAnimateToEpoch(next._sec, true);
   else alert('没有更晚的事件了');
 };
-$('wtRewind10').onclick = () => seekWebToEpoch(pbCurrentSec - 10);
-$('wtForward10').onclick = () => seekWebToEpoch(pbCurrentSec + 10);
+$('wtRewind10').onclick = () => wtAnimateToEpoch(pbCurrentSec - 10, true);
+$('wtForward10').onclick = () => wtAnimateToEpoch(pbCurrentSec + 10, true);
 $('wtZoomIn').onclick = wtZoomIn;
 $('wtZoomOut').onclick = wtZoomOut;
 window.addEventListener('resize', drawWebTimeline);
+
+// Live & Playback layout / pagination controls
+$('liveLayoutSelect').onchange = () => {
+  liveLayoutSize = Number($('liveLayoutSelect').value) || 2;
+  livePage = 0;
+  renderLiveGrid();
+};
+$('btnLivePrevPage').onclick = () => {
+  const total = Math.max(1, Math.ceil(devicesCache.length / liveLayoutSize));
+  livePage = (livePage - 1 + total) % total;
+  renderLiveGrid();
+};
+$('btnLiveNextPage').onclick = () => {
+  const total = Math.max(1, Math.ceil(devicesCache.length / liveLayoutSize));
+  livePage = (livePage + 1) % total;
+  renderLiveGrid();
+};
+
+$('pbLayoutSelect').onchange = () => {
+  pbLayoutSize = Number($('pbLayoutSelect').value) || 2;
+  pbPage = 0;
+  rebuildPlaybackGrid();
+  drawWebTimeline();
+};
+$('btnPbPrevPage').onclick = () => {
+  const filterDevId = Number($('recDevice').value || 0);
+  const cnt = filterDevId ? 1 : devicesCache.length;
+  const total = Math.max(1, Math.ceil(cnt / pbLayoutSize));
+  pbPage = (pbPage - 1 + total) % total;
+  rebuildPlaybackGrid();
+  drawWebTimeline();
+};
+$('btnPbNextPage').onclick = () => {
+  const filterDevId = Number($('recDevice').value || 0);
+  const cnt = filterDevId ? 1 : devicesCache.length;
+  const total = Math.max(1, Math.ceil(cnt / pbLayoutSize));
+  pbPage = (pbPage + 1) % total;
+  rebuildPlaybackGrid();
+  drawWebTimeline();
+};
 
 async function loadEvents() {
   const date = $('evDate').value;
@@ -750,6 +991,7 @@ document.querySelectorAll('.nav-item').forEach((btn) => {
     const tab = btn.dataset.tab;
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.add('hidden'));
     $(`tab-${tab}`).classList.remove('hidden');
+    if (tab !== 'playback') stopAllPbSlots();
     if (tab === 'live') { await loadDevices(); renderLiveGrid(); }
     if (tab === 'playback') { await loadRecordings(); setTimeout(drawWebTimeline, 50); }
     if (tab === 'events') await loadEvents();
@@ -759,6 +1001,7 @@ document.querySelectorAll('.nav-item').forEach((btn) => {
   };
 });
 
+loadRememberedCredentials();
 if (token) {
   api('/api/v1/auth/me').then((u) => {
     $('currentUser').textContent = u.username;

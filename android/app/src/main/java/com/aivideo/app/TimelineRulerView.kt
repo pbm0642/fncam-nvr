@@ -52,6 +52,7 @@ class TimelineRulerView @JvmOverloads constructor(
     private var zoomIndex = 4 // default 30 min
     private var animatedMajorMin: Float = 30f
     private var zoomAnimator: ValueAnimator? = null
+    private var scrollAnimator: ValueAnimator? = null
 
     private var currentEpochSec: Long = System.currentTimeMillis() / 1000L
     private var recordings: List<RecordingItem> = emptyList()
@@ -70,9 +71,31 @@ class TimelineRulerView @JvmOverloads constructor(
     }
 
     fun setCurrentEpochSec(epochSec: Long) {
-        if (!isDragging) {
+        if (!isDragging && scrollAnimator?.isRunning != true) {
             currentEpochSec = epochSec
             invalidate()
+        }
+    }
+
+    fun animateToEpochSec(targetSec: Long, onTick: ((Long) -> Unit)? = null) {
+        scrollAnimator?.cancel()
+        val startSec = currentEpochSec
+        if (startSec == targetSec) {
+            onTick?.invoke(targetSec)
+            invalidate()
+            return
+        }
+        val delta = (targetSec - startSec).toDouble()
+        scrollAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 320L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val f = anim.animatedValue as Float
+                currentEpochSec = startSec + (delta * f).toLong()
+                invalidate()
+                onTick?.invoke(currentEpochSec)
+            }
+            start()
         }
     }
 
@@ -209,6 +232,7 @@ class TimelineRulerView @JvmOverloads constructor(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                scrollAnimator?.cancel()
                 parent?.requestDisallowInterceptTouchEvent(true)
                 isDragging = true
                 lastTouchX = event.x

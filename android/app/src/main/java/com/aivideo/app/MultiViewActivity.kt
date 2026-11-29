@@ -2,12 +2,16 @@ package com.aivideo.app
 
 import android.app.DatePickerDialog
 import android.app.DownloadManager
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.util.Rational
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
@@ -58,6 +62,7 @@ class MultiViewActivity : AppCompatActivity() {
     )
 
     private lateinit var drawerLayout: DrawerLayout
+    private lateinit var topBar: View
     private lateinit var cameraGrid: GridLayout
     private lateinit var timelinePanel: View
     private lateinit var timelineRuler: TimelineRulerView
@@ -133,6 +138,7 @@ class MultiViewActivity : AppCompatActivity() {
 
     private fun bindViews() {
         drawerLayout = findViewById(R.id.drawerLayout)
+        topBar = findViewById(R.id.topBar)
         cameraGrid = findViewById(R.id.cameraGrid)
         timelinePanel = findViewById(R.id.timelinePanel)
         timelineRuler = findViewById(R.id.timelineRuler)
@@ -153,14 +159,18 @@ class MultiViewActivity : AppCompatActivity() {
             drawerLayout.openDrawer(GravityCompat.START)
         }
 
+        // 红圈图标：系统浮动小窗（画中画 PiP）
         findViewById<View>(R.id.btnPageSwitch).setOnClickListener {
+            enterPipMode()
+        }
+
+        // 点击页码可翻页
+        tvPageIndicator.setOnClickListener {
             val totalPages = totalPageCount()
             if (totalPages > 1) {
                 currentPage = (currentPage + 1) % totalPages
                 singleFullscreenDeviceId = null
                 rebuildGridAndPlay()
-            } else {
-                Toast.makeText(this, "当前只有 1 页", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -199,15 +209,7 @@ class MultiViewActivity : AppCompatActivity() {
         }
 
         btnSpeed.setOnClickListener {
-            playbackSpeed = when (playbackSpeed) {
-                1.0f -> 2.0f
-                2.0f -> 0.5f
-                else -> 1.0f
-            }
-            btnSpeed.text = "${playbackSpeed}x"
-            if (!isLiveMode) {
-                slots.forEach { it.player.playbackParameters = PlaybackParameters(playbackSpeed) }
-            }
+            showSpeedBottomSheet()
         }
 
         tvCurrentTime.setOnClickListener { showDatePicker() }
@@ -219,16 +221,14 @@ class MultiViewActivity : AppCompatActivity() {
         findViewById<View>(R.id.btnRewind10).setOnClickListener {
             val target = (currentEpochSec - 10).coerceAtLeast(0)
             currentEpochSec = target
-            timelineRuler.setCurrentEpochSec(target)
-            updateTimeBubble(target)
+            timelineRuler.animateToEpochSec(target) { updateTimeBubble(it) }
             seekAllToEpoch(target)
         }
         findViewById<View>(R.id.btnForward10).setOnClickListener {
             val nowSec = System.currentTimeMillis() / 1000L
             val target = (currentEpochSec + 10).coerceAtMost(nowSec)
             currentEpochSec = target
-            timelineRuler.setCurrentEpochSec(target)
-            updateTimeBubble(target)
+            timelineRuler.animateToEpochSec(target) { updateTimeBubble(it) }
             if (nowSec - target <= 3) switchToLive() else seekAllToEpoch(target)
         }
         findViewById<View>(R.id.btnZoomIn).setOnClickListener {
@@ -596,6 +596,7 @@ class MultiViewActivity : AppCompatActivity() {
 
     private fun startLiveForSlot(slot: CameraSlot) {
         slot.currentRecording = null
+        slot.playerView.visibility = View.VISIBLE
         slot.tvBadge.text = "LIVE"
         slot.tvBadge.setTextColor(Color.parseColor("#60A5FA"))
         slot.tvStatus.text = "正在连接 ${slot.device.name}..."
@@ -671,6 +672,8 @@ class MultiViewActivity : AppCompatActivity() {
         if (rec == null) {
             slot.currentRecording = null
             slot.player.stop()
+            slot.player.clearMediaItems()
+            slot.playerView.visibility = View.INVISIBLE
             slot.tvBadge.text = "回放"
             slot.tvBadge.setTextColor(Color.parseColor("#F59E0B"))
             slot.tvStatus.text = "该时段无录像"
@@ -678,6 +681,7 @@ class MultiViewActivity : AppCompatActivity() {
             return
         }
 
+        slot.playerView.visibility = View.VISIBLE
         val offsetMs = ((epochSec - rec.startEpochSec).coerceAtLeast(0L)) * 1000L
         slot.tvBadge.text = "回放"
         slot.tvBadge.setTextColor(Color.parseColor("#F59E0B"))
@@ -790,14 +794,99 @@ class MultiViewActivity : AppCompatActivity() {
             return
         }
         currentEpochSec = target.epochSec
-        timelineRuler.setCurrentEpochSec(target.epochSec)
-        updateTimeBubble(target.epochSec)
+        timelineRuler.animateToEpochSec(target.epochSec) { updateTimeBubble(it) }
         Toast.makeText(
             this,
             "${target.deviceName} · ${target.typeName} (${target.createdAt.takeLast(8)})",
             Toast.LENGTH_SHORT
         ).show()
         seekAllToEpoch(target.epochSec)
+    }
+
+    private fun enterPipMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            } catch (e: Exception) {
+                Toast.makeText(this, "无法开启浮动小窗: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            Toast.makeText(this, "当前系统版本不支持浮动小窗", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        topBar.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+        timelinePanel.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+        slots.forEach { slot ->
+            slot.tvName.visibility =
+                if (!isInPictureInPictureMode && showInfoBar) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun showSpeedBottomSheet() {
+        val dialog = BottomSheetDialog(this)
+        val view = layoutInflater.inflate(R.layout.bottom_sheet_speed_menu, null)
+        val container = view.findViewById<LinearLayout>(R.id.speedListContainer)
+        dialog.setContentView(view)
+
+        val options = listOf(
+            0.25f to "0.25 倍",
+            0.5f to "0.5 倍",
+            1.0f to "正常",
+            1.5f to "1.5 倍",
+            2.0f to "2.0 倍",
+            3.0f to "3.0 倍",
+            5.0f to "5.0 倍",
+            8.0f to "MAX (仅播放关键帧)"
+        )
+
+        options.forEachIndexed { idx, (speed, label) ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(56, 36, 56, 36)
+            }
+            val tvLabel = TextView(this).apply {
+                text = label
+                textSize = 16f
+                setTextColor(Color.parseColor("#1F2937"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val tvCheck = TextView(this).apply {
+                text = if (playbackSpeed == speed) "✓" else ""
+                textSize = 18f
+                setTextColor(Color.parseColor("#1A84E0"))
+            }
+            row.addView(tvLabel)
+            row.addView(tvCheck)
+            row.setOnClickListener {
+                playbackSpeed = speed
+                btnSpeed.text = if (speed >= 8.0f) "MAX" else "${speed}x"
+                if (!isLiveMode) {
+                    slots.forEach { it.player.playbackParameters = PlaybackParameters(playbackSpeed) }
+                }
+                dialog.dismiss()
+            }
+            container.addView(row)
+
+            if (idx < options.size - 1) {
+                val divider = View(this).apply {
+                    setBackgroundColor(Color.parseColor("#E5E7EB"))
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+                }
+                container.addView(divider)
+            }
+        }
+
+        dialog.show()
     }
 
     private fun showDatePicker() {

@@ -15,6 +15,10 @@
       <div class="login-sub">飞牛 NAS 仿群晖监控控制台</div>
       <input id="loginUser" class="input" type="text" placeholder="账号 (默认 admin)" value="admin" />
       <input id="loginPass" class="input" type="password" placeholder="密码 (默认 admin123)" />
+      <label class="check-row" style="justify-content:flex-start;">
+        <input id="loginRememberPwd" type="checkbox" />
+        <span>记住密码</span>
+      </label>
       <button id="btnLogin" class="btn primary full">登 录</button>
       <div id="loginErr" class="err-msg"></div>
     </div>
@@ -28,7 +32,7 @@
         <div id="storageBadge" class="brand-sub">已用存储: 0 B</div>
       </div>
       <nav class="nav">
-        <button class="nav-item active" data-tab="live">📺 多路实时观看</button>
+        <button class="nav-item active" data-tab="live">📺 实时观看</button>
         <button class="nav-item" data-tab="playback">🎞 时间轴录像回放</button>
         <button class="nav-item" data-tab="events">🔔 移动侦测事件</button>
         <button class="nav-item" data-tab="devices">📹 摄像机管理</button>
@@ -41,22 +45,44 @@
     </aside>
 
     <main class="main-content">
-      <!-- 多路实时观看 -->
+      <!-- 实时观看 -->
       <section id="tab-live" class="tab-panel">
         <div class="panel-header">
-          <h2>多路实时观看</h2>
-          <button id="btnRefreshLive" class="btn">刷新画面</button>
+          <h2>实时观看</h2>
+          <div class="toolbar">
+            <select id="liveLayoutSelect" class="input inline">
+              <option value="1">1 画面 (1×1)</option>
+              <option value="2" selected>2 画面 (1×2)</option>
+              <option value="4">4 画面 (2×2)</option>
+              <option value="6">6 画面 (2×3)</option>
+              <option value="9">9 画面 (3×3)</option>
+            </select>
+            <button id="btnLivePrevPage" class="btn small">上一页</button>
+            <span id="livePageLabel" class="wt-zoom-badge">1 / 1</span>
+            <button id="btnLiveNextPage" class="btn small">下一页</button>
+            <button id="btnRefreshLive" class="btn">刷新画面</button>
+          </div>
         </div>
-        <div id="liveGrid" class="live-grid"></div>
+        <div id="liveGrid" class="live-grid grid-2"></div>
       </section>
 
-      <!-- 仿群晖 DS cam 时间轴录像回放 -->
+      <!-- 仿群晖 DS cam 多画面同步时间轴录像回放 -->
       <section id="tab-playback" class="tab-panel hidden">
         <div class="panel-header">
           <h2>时间轴录像回放</h2>
           <div class="toolbar">
             <input id="recDate" type="date" class="input inline" />
             <select id="recDevice" class="input inline"></select>
+            <select id="pbLayoutSelect" class="input inline">
+              <option value="1">1 画面</option>
+              <option value="2" selected>2 画面</option>
+              <option value="4">4 画面</option>
+              <option value="6">6 画面</option>
+              <option value="9">9 画面</option>
+            </select>
+            <button id="btnPbPrevPage" class="btn small">上一页</button>
+            <span id="pbPageLabel" class="wt-zoom-badge">1 / 1</span>
+            <button id="btnPbNextPage" class="btn small">下一页</button>
             <button id="btnLoadRecs" class="btn primary">刷新录像</button>
             <a id="btnDownloadCurrent" class="btn hidden" download>下载当前录像</a>
           </div>
@@ -64,17 +90,24 @@
 
         <div class="playback-layout">
           <div class="player-column">
-            <div class="player-box">
-              <video id="playbackVideo" playsinline></video>
-              <div id="playbackMeta" class="playback-meta">拖动下方时间轴或点击右侧录像开始回放</div>
-            </div>
+            <div id="playbackGrid" class="pb-grid grid-2"></div>
+            <div id="playbackMeta" class="playback-meta">拖动下方时间轴或点击右侧录像开始回放（进入默认不自动播放）</div>
 
             <!-- 仿 DS cam 时间轴控制区 -->
             <div class="web-timeline-panel">
               <div class="wt-controls">
                 <div class="wt-left">
-                  <button id="wtPlayPause" class="wt-btn">⏸ 暂停</button>
-                  <button id="wtSpeed" class="wt-btn">1.0x</button>
+                  <button id="wtPlayPause" class="wt-btn">▶ 播放</button>
+                  <select id="wtSpeedSelect" class="wt-select">
+                    <option value="0.25">0.25x</option>
+                    <option value="0.5">0.5x</option>
+                    <option value="1" selected>1.0x</option>
+                    <option value="1.5">1.5x</option>
+                    <option value="2">2.0x</option>
+                    <option value="3">3.0x</option>
+                    <option value="5">5.0x</option>
+                    <option value="8">MAX (8x)</option>
+                  </select>
                 </div>
                 <div class="wt-bubble-wrap">
                   <div id="wtTimeBubble" class="wt-bubble">--:--:--</div>
