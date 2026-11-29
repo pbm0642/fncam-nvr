@@ -19,8 +19,8 @@ jobs:
       - name: Build Docker image (amd64)
         run: |
           docker build -t fncam-nvr:latest ./server
-          docker save fncam-nvr:latest | gzip > fncam-nvr-amd64.tar.gz
-          ls -lh fncam-nvr-amd64.tar.gz
+          docker save fncam-nvr:latest -o fncam-nvr-amd64.tar
+          ls -lh fncam-nvr-amd64.tar
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -46,6 +46,6 @@ jobs:
           tag_name: latest
           name: FnCam NVR 飞牛镜像 & 手机端 APK (最新构建)
           files: |
-            fncam-nvr-amd64.tar.gz
+            fncam-nvr-amd64.tar
             fncam-dscam.apk
           make_latest: true
