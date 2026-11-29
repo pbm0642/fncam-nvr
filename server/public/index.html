@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FnCam NVR · 飞牛监控控制台</title>
+  <link rel="stylesheet" href="/style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+</head>
+<body>
+  <!-- 登录页 -->
+  <div id="loginView" class="login-wrap">
+    <div class="login-card">
+      <div class="login-brand">FnCam NVR</div>
+      <div class="login-sub">飞牛 NAS 仿群晖监控控制台</div>
+      <input id="loginUser" class="input" type="text" placeholder="账号 (默认 admin)" value="admin" />
+      <input id="loginPass" class="input" type="password" placeholder="密码 (默认 admin123)" />
+      <button id="btnLogin" class="btn primary full">登 录</button>
+      <div id="loginErr" class="err-msg"></div>
+    </div>
+  </div>
+
+  <!-- 主控制台 -->
+  <div id="appView" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-title">FnCam NVR</div>
+        <div id="storageBadge" class="brand-sub">已用存储: 0 B</div>
+      </div>
+      <nav class="nav">
+        <button class="nav-item active" data-tab="live">📺 多路实时观看</button>
+        <button class="nav-item" data-tab="playback">🎞 录像回放</button>
+        <button class="nav-item" data-tab="events">🔔 移动侦测事件</button>
+        <button class="nav-item" data-tab="devices">📹 摄像机管理</button>
+        <button class="nav-item" data-tab="settings">⚙ 系统与存储设置</button>
+      </nav>
+      <div class="sidebar-footer">
+        <span id="currentUser">admin</span>
+        <button id="btnLogout" class="btn ghost small">退出</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <!-- 多路实时观看 -->
+      <section id="tab-live" class="tab-panel">
+        <div class="panel-header">
+          <h2>多路实时观看</h2>
+          <button id="btnRefreshLive" class="btn">刷新画面</button>
+        </div>
+        <div id="liveGrid" class="live-grid"></div>
+      </section>
+
+      <!-- 录像回放 -->
+      <section id="tab-playback" class="tab-panel hidden">
+        <div class="panel-header">
+          <h2>录像回放</h2>
+          <div class="toolbar">
+            <input id="recDate" type="date" class="input inline" />
+            <select id="recDevice" class="input inline"></select>
+            <button id="btnLoadRecs" class="btn primary">查询</button>
+          </div>
+        </div>
+        <div class="playback-layout">
+          <div class="player-box">
+            <video id="playbackVideo" controls playsinline></video>
+            <div id="playbackMeta" class="playback-meta">请从右侧选择录像播放</div>
+          </div>
+          <div id="recList" class="list-box"></div>
+        </div>
+      </section>
+
+      <!-- 移动侦测事件 -->
+      <section id="tab-events" class="tab-panel hidden">
+        <div class="panel-header">
+          <h2>移动侦测事件</h2>
+          <div class="toolbar">
+            <input id="evDate" type="date" class="input inline" />
+            <button id="btnLoadEvents" class="btn primary">刷新</button>
+            <button id="btnClearEvents" class="btn danger">清空事件</button>
+          </div>
+        </div>
+        <div id="eventGrid" class="event-grid"></div>
+      </section>
+
+      <!-- 摄像机管理 -->
+      <section id="tab-devices" class="tab-panel hidden">
+        <div class="panel-header">
+          <h2>摄像机管理</h2>
+          <button id="btnAddDevice" class="btn primary">+ 添加摄像机</button>
+        </div>
+        <div id="deviceTable" class="card-list"></div>
+      </section>
+
+      <!-- 系统设置 -->
+      <section id="tab-settings" class="tab-panel hidden">
+        <div class="panel-header">
+          <h2>系统与存储设置</h2>
+        </div>
+        <div class="settings-grid">
+          <div class="card">
+            <h3>移动侦测与录像参数</h3>
+            <label class="field">
+              <span>移动侦测灵敏度（1~100，数值越小越灵敏，默认 12）</span>
+              <input id="setSensitivity" type="number" min="1" max="100" class="input" />
+            </label>
+            <label class="field">
+              <span>画面静止多少秒后停止录像（默认 20 秒）</span>
+              <input id="setStopDelay" type="number" min="10" max="600" class="input" />
+            </label>
+            <label class="field">
+              <span>录像体积策略</span>
+              <select id="setQuality" class="input">
+                <option value="copy">原画直存（极低 CPU，文件较大）</option>
+                <option value="compress">压缩省空间（H.264 15fps 900k，体积小 3~5 倍）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>录像保留天数（0 表示不按天清理）</span>
+              <input id="setKeepDays" type="number" min="0" max="365" class="input" />
+            </label>
+            <label class="field">
+              <span>最大存储占用上限 GB（超出自动覆盖最旧录像）</span>
+              <input id="setMaxGb" type="number" min="0" max="10000" class="input" />
+            </label>
+            <button id="btnSaveSettings" class="btn primary">保存设置</button>
+          </div>
+
+          <div class="card">
+            <h3>修改管理员密码</h3>
+            <label class="field">
+              <span>原密码</span>
+              <input id="oldPwd" type="password" class="input" />
+            </label>
+            <label class="field">
+              <span>新密码（至少 6 位）</span>
+              <input id="newPwd" type="password" class="input" />
+            </label>
+            <button id="btnChangePwd" class="btn primary">更新密码</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 添加/编辑摄像机弹窗 -->
+  <div id="deviceModal" class="modal hidden">
+    <div class="modal-card">
+      <h3 id="modalTitle">添加摄像机</h3>
+      <label class="field">
+        <span>摄像机名称</span>
+        <input id="devName" class="input" placeholder="例如：门左" />
+      </label>
+      <label class="field">
+        <span>快捷模板（乐橙 / 大华）</span>
+        <div class="toolbar">
+          <button type="button" id="tplImouMain" class="btn small">乐橙主码流模板</button>
+          <button type="button" id="tplImouSub" class="btn small">乐橙子码流(省空间)</button>
+        </div>
+      </label>
+      <label class="field">
+        <span>RTSP 地址（含账号密码）</span>
+        <input id="devRtsp" class="input" placeholder="rtsp://admin:密码@192.168.10.34:554/cam/realmonitor?channel=1&subtype=0" />
+      </label>
+      <label class="field">
+        <span>录像模式</span>
+        <select id="devMode" class="input">
+          <option value="motion">仅移动侦测录像（推荐，平时不录）</option>
+          <option value="continuous">24 小时连续分段录像</option>
+          <option value="off">关闭录像（仅实时预览）</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>移动侦测来源（仅“移动侦测录像”生效）</span>
+        <select id="devMotionSource" class="input">
+          <option value="nvr">NAS 本机算法侦测（兼容所有摄像机）</option>
+          <option value="onvif">摄像机内置侦测 (ONVIF 事件，NAS 零 CPU)</option>
+        </select>
+      </label>
+      <label class="field" id="onvifPortField">
+        <span>摄像机 ONVIF 端口（默认 80）</span>
+        <input id="devOnvifPort" type="number" min="1" max="65535" class="input" value="80" />
+      </label>
+      <div class="modal-actions">
+        <button id="btnCancelDev" class="btn ghost">取消</button>
+        <button id="btnSaveDev" class="btn primary">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

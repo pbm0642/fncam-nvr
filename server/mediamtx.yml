@@ -1,0 +1,20 @@
+logLevel: warn
+api: yes
+apiAddress: 127.0.0.1:9997
+
+rtsp: yes
+rtspAddress: :8554
+protocols: [tcp]
+
+hls: yes
+hlsAddress: 127.0.0.1:8888
+hlsVariant: mpegts
+hlsSegmentCount: 6
+hlsSegmentDuration: 2s
+hlsAllowOrigin: "*"
+
+webrtc: no
+rtmp: no
+srt: no
+
+paths: {}

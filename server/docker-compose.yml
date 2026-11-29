@@ -1,0 +1,14 @@
+services:
+  fncam-nvr:
+    image: fncam-nvr:latest
+    container_name: fncam-nvr
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      - TZ=Asia/Shanghai
+      - PORT=8090
+      - DATA_DIR=/data
+    volumes:
+      - ./data:/data
+      - /vol2/1000/NVR:/data/recordings
