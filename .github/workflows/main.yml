@@ -28,6 +28,16 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Restore fixed Android signing keystore
+        if: ${{ secrets.FNCAM_KEYSTORE_BASE64 != '' }}
+        env:
+          FNCAM_KEYSTORE_BASE64: ${{ secrets.FNCAM_KEYSTORE_BASE64 }}
+        run: |
+          echo "$FNCAM_KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > android/app/fncam-signing.p12
+          ALIAS=$(keytool -list -keystore android/app/fncam-signing.p12 -storetype PKCS12 -storepass fncam2026 | awk -F, '/PrivateKeyEntry/{print $1; exit}')
+          echo "Detected keystore alias: $ALIAS"
+          echo "FNCAM_KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
