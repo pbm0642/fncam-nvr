@@ -1,13 +1,12 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">鎱х溂鐩戞帶</string>
-    <string name="login_brand">鎱х溂鐩戞帶</string>
-    <string name="hint_server">鏈嶅姟鍣ㄥ湴鍧€ (濡?192.168.10.100:8080)</string>
-    <string name="hint_username">璐﹀彿</string>
-    <string name="hint_password">瀵嗙爜</string>
+    <string name="app_name">FnCam</string>
+    <string name="login_brand">FnCam</string>
+    <string name="hint_server">服务器地址 (如 192.168.10.100:8090)</string>
+    <string name="hint_username">账号</string>
+    <string name="hint_password">密码</string>
     <string name="label_https">HTTPS</string>
-    <string name="label_remember">璁颁綇鎴戠殑鐧诲綍鐘舵€?/string>
-    <string name="btn_login">鐧诲綍</string>
-    <string name="press_back_again">鍐嶆寜涓€娆￠€€鍑哄簲鐢?/string>
+    <string name="label_remember">记住我的登录状态</string>
+    <string name="btn_login">登录</string>
+    <string name="press_back_again">再按一次退出应用</string>
 </resources>
-
