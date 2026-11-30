@@ -692,7 +692,7 @@ function runStorageCleanup() {
     const kept = [];
     for (const rec of db.recordings) {
       const t = new Date(rec.started_at.replace(' ', 'T')).getTime();
-      if (rec.status !== 'recording' && t > 0 && t < cutoff) {
+      if (rec.status !== 'recording' && !rec.locked && t > 0 && t < cutoff) {
         try { if (rec.file_path && fs.existsSync(rec.file_path)) fs.unlinkSync(rec.file_path); } catch {}
         removed++;
       } else {
@@ -709,7 +709,7 @@ function runStorageCleanup() {
       const toDelete = new Set();
       for (const rec of sorted) {
         if (total <= maxBytes) break;
-        if (rec.status === 'recording') continue;
+        if (rec.status === 'recording' || rec.locked) continue;
         toDelete.add(rec.id);
         total -= (Number(rec.size) || 0);
         try { if (rec.file_path && fs.existsSync(rec.file_path)) fs.unlinkSync(rec.file_path); } catch {}

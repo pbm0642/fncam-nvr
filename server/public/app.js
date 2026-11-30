@@ -118,7 +118,6 @@ async function initApp() {
   const now = new Date();
   calViewYear = now.getFullYear();
   calViewMonth = now.getMonth();
-  $('evDate').value = todayStr();
   await refreshSystemInfo();
   await loadDevices();
   renderLiveGrid();
@@ -142,6 +141,13 @@ async function loadDevices() {
     [...pbSelectedIds].forEach((id) => {
       if (!validIds.has(id)) pbSelectedIds.delete(id);
     });
+  }
+  const evDevSel = $('evDeviceFilter');
+  if (evDevSel) {
+    const prev = evDevSel.value;
+    evDevSel.innerHTML = '<option value="">全部摄像机</option>' +
+      devicesCache.map((d) => `<option value="${d.id}">${d.name}</option>`).join('');
+    if (prev) evDevSel.value = prev;
   }
   renderPbCameraList();
   renderDeviceTable();
@@ -395,7 +401,69 @@ let pbRecDates = new Set();
 
 let pbSlots = []; // { device, video, overlay, overlayText, statusEl, currentRec }
 let pbRecordings = [];
+let pbLoadedDates = new Set();
+let pbLoadingDates = new Set();
 let pbEvents = [];
+
+function shiftDateStr(dateStr, deltaDays) {
+  const parts = dateStr.split('-').map(Number);
+  const d = new Date(parts[0], (parts[1] || 1) - 1, (parts[2] || 1) + deltaDays);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function epochToDateStr(epochSec) {
+  const d = new Date(epochSec * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+async function ensurePlaybackDatesLoaded(dateList) {
+  const missing = dateList.filter((d) => d && !pbLoadedDates.has(d) && !pbLoadingDates.has(d));
+  if (!missing.length) return;
+  missing.forEach((d) => pbLoadingDates.add(d));
+  const sorted = [...missing].sort();
+  try {
+    const recs = await api(
+      `/api/v1/recordings?start_date=${encodeURIComponent(sorted[0])}&end_date=${encodeURIComponent(sorted[sorted.length - 1])}`
+    );
+    const byId = new Map(pbRecordings.map((r) => [r.id, r]));
+    for (const r of recs) {
+      const s = parseEpochSec(r.started_at);
+      const e = Math.max(s + (r.duration || 1), parseEpochSec(r.ended_at));
+      byId.set(r.id, Object.assign({}, r, { _startSec: s, _endSec: e }));
+    }
+    pbRecordings = [...byId.values()].sort((a, b) => a._startSec - b._startSec);
+    missing.forEach((d) => pbLoadedDates.add(d));
+    drawWebTimeline();
+  } catch {
+    // ignore transient error
+  } finally {
+    missing.forEach((d) => pbLoadingDates.delete(d));
+  }
+}
+
+function syncCrossDayCursor(epochSec) {
+  const curDate = epochToDateStr(epochSec);
+  if (curDate !== pbSelectedDate) {
+    pbSelectedDate = curDate;
+    const parts = curDate.split('-').map(Number);
+    const y = parts[0];
+    const m = (parts[1] || 1) - 1;
+    if (y !== calViewYear || m !== calViewMonth) {
+      calViewYear = y;
+      calViewMonth = m;
+      loadCalendarDates();
+    } else {
+      renderCalendar();
+    }
+  }
+  ensurePlaybackDatesLoaded([
+    shiftDateStr(curDate, -1),
+    curDate,
+    shiftDateStr(curDate, 1)
+  ]);
+}
 let pbCurrentSec = Math.floor(Date.now() / 1000);
 let pbIsPlaying = false;
 let pbMuted = false;
@@ -788,11 +856,19 @@ function drawWebTimeline() {
     ctx.lineTo(x, trackTop);
     ctx.stroke();
     if (isMajor) {
-      ctx.fillText(formatHmSec(t), x, trackTop - 9);
+      const dt = new Date(t * 1000);
+      const isMidnight = dt.getHours() === 0 && dt.getMinutes() === 0;
+      if (isMidnight) {
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(`${String(dt.getMonth() + 1).padStart(2, '0')}/${String(dt.getDate()).padStart(2, '0')} 00:00`, x, trackTop - 9);
+        ctx.fillStyle = '#94a3b8';
+      } else {
+        ctx.fillText(formatHmSec(t), x, trackTop - 9);
+      }
     }
   }
 
-  // Yellow/Gold playhead needle (Hikvision NVR style)
+  // Yellow/Gold playhead needle
   ctx.strokeStyle = '#facc15';
   ctx.lineWidth = 2.2;
   ctx.beginPath();
@@ -802,6 +878,7 @@ function drawWebTimeline() {
 
   ctx.restore();
   $('wtTimeBubble').textContent = formatTimeSec(pbCurrentSec);
+  syncCrossDayCursor(pbCurrentSec);
 }
 
 // ============================================================
@@ -855,8 +932,14 @@ async function loadRecordings() {
   rebuildPlaybackGrid();
   loadCalendarDates();
 
+  pbRecordings = [];
+  pbLoadedDates.clear();
+  pbLoadingDates.clear();
+
+  const prevDate = shiftDateStr(pbSelectedDate, -1);
+  const nextDate = shiftDateStr(pbSelectedDate, 1);
   const [recs, evData] = await Promise.all([
-    api(`/api/v1/recordings?date=${encodeURIComponent(pbSelectedDate)}`),
+    api(`/api/v1/recordings?start_date=${encodeURIComponent(prevDate)}&end_date=${encodeURIComponent(nextDate)}`),
     api(`/api/v1/events?date=${encodeURIComponent(pbSelectedDate)}`)
   ]);
 
@@ -866,23 +949,26 @@ async function loadRecordings() {
     return Object.assign({}, r, { _startSec: s, _endSec: e });
   }).sort((a, b) => a._startSec - b._startSec);
 
+  pbLoadedDates.add(prevDate);
+  pbLoadedDates.add(pbSelectedDate);
+  pbLoadedDates.add(nextDate);
+
   pbEvents = (evData.list || []).map((ev) => Object.assign({}, ev, { _sec: parseEpochSec(ev.created_at) }))
     .sort((a, b) => a._sec - b._sec);
 
-  const vis = visiblePbRecordings();
-  if (!vis.length) {
-    // Anchor timeline at noon of selected date
+  const visToday = visiblePbRecordings().filter((r) => (r.started_at || '').startsWith(pbSelectedDate));
+  if (!visToday.length) {
     pbCurrentSec = parseEpochSec(`${pbSelectedDate} 12:00:00`);
-    $('playbackMeta').textContent = `${pbSelectedDate} · 当前勾选摄像机暂无录像`;
+    $('playbackMeta').textContent = `${pbSelectedDate} · 当前勾选摄像机暂无录像（可左右拖动跨天查看）`;
     drawWebTimeline();
     return;
   }
 
   // 进入回放默认不自动播放，指针停在当天最新一段录像开头待命
-  const latest = vis[vis.length - 1];
+  const latest = visToday[visToday.length - 1];
   pbCurrentSec = latest._startSec;
   $('btnDownloadCurrent').classList.add('hidden');
-  $('playbackMeta').textContent = `${pbSelectedDate} · 共 ${vis.length} 段录像，点击播放或拖动时间轴开始回放`;
+  $('playbackMeta').textContent = `${pbSelectedDate} · 共 ${visToday.length} 段录像，点击播放或拖动时间轴开始回放`;
   drawWebTimeline();
 }
 
@@ -1030,23 +1116,314 @@ $('btnLiveNextPage').onclick = () => {
   renderLiveGrid();
 };
 
-async function loadEvents() {
-  const date = $('evDate').value;
-  const data = await api(`/api/v1/events?date=${encodeURIComponent(date)}`);
+// ============================================================
+// 移动侦测快照（与录像管理一致：日期树 + Windows 多选 + 右键菜单 + 点击图片弹窗播放录像）
+// ============================================================
+let evTreeData = { total: 0, days: [] };
+let evExpandedDates = new Set();
+let evFilterDate = '';
+let evFilterPeriod = '';
+let evAllItems = [];
+let evVisibleItems = [];
+let evSelectedIds = new Set();
+let evAnchorIndex = -1;
+let evSortDesc = true;
+let evTreeCtxTarget = null;
+
+function updateEvSelectionUI() {
+  document.querySelectorAll('.ev-snap-card').forEach((card) => {
+    const id = Number(card.dataset.evId);
+    card.classList.toggle('selected', evSelectedIds.has(id));
+  });
+  const count = evSelectedIds.size;
+  if ($('evBtnPlay')) $('evBtnPlay').disabled = count === 0;
+  if ($('evBtnDownload')) $('evBtnDownload').disabled = count === 0;
+  if ($('evDelSelected')) $('evDelSelected').disabled = count === 0;
+  const st = $('evFooterStatus');
+  if (st) {
+    st.textContent = count > 0
+      ? `共 ${evVisibleItems.length} 张快照 · 已选择 ${count} 张`
+      : `${evVisibleItems.length} 张快照`;
+  }
+}
+
+function renderEvDateTree() {
+  const box = $('evDateTree');
+  if (!box) return;
+  let html = `
+    <div class="rm-tree-row ${!evFilterDate ? 'active' : ''}"
+         onclick="selectEvTree('', '')"
+         oncontextmenu="handleEvTreeContextMenu('', '', event)">
+      <span class="rm-tree-left"><span>所有日期</span></span>
+      <span class="rm-tree-count">${evTreeData.total || 0}</span>
+    </div>
+  `;
+  for (const day of (evTreeData.days || [])) {
+    const expanded = evExpandedDates.has(day.date);
+    const isDateActive = evFilterDate === day.date && !evFilterPeriod;
+    html += `
+      <div class="rm-tree-row ${isDateActive ? 'active' : ''}"
+           onclick="selectEvTree('${day.date}', '')"
+           oncontextmenu="handleEvTreeContextMenu('${day.date}', '', event)">
+        <span class="rm-tree-left">
+          <span class="rm-tree-arrow" onclick="event.stopPropagation(); toggleEvDateExpand('${day.date}')">${expanded ? '▼' : '▶'}</span>
+          <span>${day.date}</span>
+        </span>
+        <span class="rm-tree-count">${day.total}</span>
+      </div>
+    `;
+    if (expanded) {
+      html += `
+        <div class="rm-tree-row sub ${evFilterDate === day.date && evFilterPeriod === 'am' ? 'active' : ''}"
+             onclick="selectEvTree('${day.date}', 'am')"
+             oncontextmenu="handleEvTreeContextMenu('${day.date}', 'am', event)">
+          <span>00 - 12</span>
+          <span class="rm-tree-count">${day.am}</span>
+        </div>
+        <div class="rm-tree-row sub ${evFilterDate === day.date && evFilterPeriod === 'pm' ? 'active' : ''}"
+             onclick="selectEvTree('${day.date}', 'pm')"
+             oncontextmenu="handleEvTreeContextMenu('${day.date}', 'pm', event)">
+          <span>12 - 24</span>
+          <span class="rm-tree-count">${day.pm}</span>
+        </div>
+      `;
+    }
+  }
+  box.innerHTML = html;
+}
+
+window.toggleEvDateExpand = function (dateStr) {
+  if (evExpandedDates.has(dateStr)) evExpandedDates.delete(dateStr);
+  else evExpandedDates.add(dateStr);
+  renderEvDateTree();
+};
+
+window.selectEvTree = function (dateStr, period) {
+  evFilterDate = dateStr;
+  evFilterPeriod = period;
+  if (dateStr) evExpandedDates.add(dateStr);
+  renderEvDateTree();
+  loadEvFiles();
+};
+
+function renderEvGrid() {
   const box = $('eventGrid');
-  if (!data.list.length) {
-    box.innerHTML = '<div class="card">该日期暂无移动侦测事件</div>';
+  if (!box) return;
+  const items = [...evAllItems].sort((a, b) => evSortDesc
+    ? (b.created_at || '').localeCompare(a.created_at || '') || (b.id - a.id)
+    : (a.created_at || '').localeCompare(b.created_at || '') || (a.id - b.id));
+  evVisibleItems = items;
+
+  const visSet = new Set(items.map((e) => e.id));
+  [...evSelectedIds].forEach((id) => { if (!visSet.has(id)) evSelectedIds.delete(id); });
+
+  if (!items.length) {
+    box.innerHTML = '<div style="grid-column:1/-1;padding:40px;text-align:center;color:#64748b;font-size:13px;">该条件下暂无移动侦测快照</div>';
+    updateEvSelectionUI();
     return;
   }
-  box.innerHTML = data.list.map((ev) => `
-    <div class="event-card">
-      ${ev.snapshot_url ? `<img src="${ev.snapshot_url}" alt="snapshot" />` : ''}
-      <div class="event-body">
-        <strong>${ev.device_name}</strong> · ${ev.type_name}
-        <div style="color:#94a3b8;font-size:12px;margin-top:4px">${ev.created_at}</div>
+
+  box.innerHTML = items.map((ev, idx) => {
+    const hasRec = Boolean(ev.recording);
+    const badge = hasRec
+      ? `<span class="ev-snap-badge">▶ ${formatDurationHms(ev.recording.duration)}</span>`
+      : '<span class="ev-snap-badge norec">无关联录像</span>';
+    return `
+      <div class="ev-snap-card ${evSelectedIds.has(ev.id) ? 'selected' : ''}"
+           data-ev-id="${ev.id}"
+           data-idx="${idx}"
+           onclick="handleEvCardClick(${idx}, ${ev.id}, event)"
+           ondblclick="playEvRecording(${ev.id})"
+           oncontextmenu="handleEvContextMenu(${idx}, ${ev.id}, event)">
+        <div class="ev-snap-img-wrap" onclick="handleEvImgClick(${idx}, ${ev.id}, event)" title="${hasRec ? '点击播放对应录像' : '未找到对应录像'}">
+          ${ev.snapshot_url ? `<img src="${ev.snapshot_url}" alt="snapshot" loading="lazy" />` : '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#475569;font-size:12px;">无快照图</div>'}
+          <div class="ev-snap-play-mask"><div class="ev-snap-play-btn">▶</div></div>
+          ${badge}
+        </div>
+        <div class="ev-snap-body">
+          <div class="ev-snap-title">
+            <span>${ev.device_name}</span>
+            <span style="font-size:11px;color:#94a3b8;font-weight:400;">${ev.type_name || '移动侦测'}</span>
+          </div>
+          <div class="ev-snap-time">${ev.created_at}</div>
+        </div>
       </div>
-    </div>
-  `).join('');
+    `;
+  }).join('');
+  updateEvSelectionUI();
+}
+
+window.handleEvCardClick = function (idx, id, e) {
+  hideRmContextMenu();
+  if (e.shiftKey && evAnchorIndex >= 0 && evAnchorIndex < evVisibleItems.length) {
+    if (!e.ctrlKey && !e.metaKey) evSelectedIds.clear();
+    const start = Math.min(evAnchorIndex, idx);
+    const end = Math.max(evAnchorIndex, idx);
+    for (let i = start; i <= end; i++) evSelectedIds.add(evVisibleItems[i].id);
+  } else if (e.ctrlKey || e.metaKey) {
+    if (evSelectedIds.has(id)) evSelectedIds.delete(id);
+    else evSelectedIds.add(id);
+    evAnchorIndex = idx;
+  } else {
+    evSelectedIds.clear();
+    evSelectedIds.add(id);
+    evAnchorIndex = idx;
+  }
+  updateEvSelectionUI();
+};
+
+window.handleEvImgClick = function (idx, id, e) {
+  if (e.ctrlKey || e.metaKey || e.shiftKey) return; // let card multi-select handle Ctrl/Shift
+  e.stopPropagation();
+  hideRmContextMenu();
+  evSelectedIds.clear();
+  evSelectedIds.add(id);
+  evAnchorIndex = idx;
+  updateEvSelectionUI();
+  playEvRecording(id);
+};
+
+window.handleEvContextMenu = function (idx, id, e) {
+  e.preventDefault();
+  e.stopPropagation();
+  hideRmContextMenu();
+  if (!evSelectedIds.has(id)) {
+    evSelectedIds.clear();
+    evSelectedIds.add(id);
+    evAnchorIndex = idx;
+    updateEvSelectionUI();
+  }
+  const menu = $('evContextMenu');
+  if (!menu) return;
+  menu.classList.remove('hidden');
+  const mw = menu.offsetWidth || 160;
+  const mh = menu.offsetHeight || 130;
+  menu.style.left = `${Math.max(8, Math.min(e.clientX, window.innerWidth - mw - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(e.clientY, window.innerHeight - mh - 8))}px`;
+};
+
+window.handleEvTreeContextMenu = function (dateStr, period, e) {
+  e.preventDefault();
+  e.stopPropagation();
+  hideRmContextMenu();
+  const devId = Number($('evDeviceFilter').value || 0);
+  const label = !dateStr
+    ? '所有日期'
+    : (period === 'am' ? `${dateStr} (00 - 12)` : (period === 'pm' ? `${dateStr} (12 - 24)` : dateStr));
+  evTreeCtxTarget = !dateStr
+    ? { all: true, device_id: devId || undefined, label }
+    : { date: dateStr, period, device_id: devId || undefined, label };
+  const menu = $('evTreeContextMenu');
+  if (!menu) return;
+  menu.classList.remove('hidden');
+  const mw = menu.offsetWidth || 160;
+  const mh = menu.offsetHeight || 60;
+  menu.style.left = `${Math.max(8, Math.min(e.clientX, window.innerWidth - mw - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(e.clientY, window.innerHeight - mh - 8))}px`;
+};
+
+window.playEvRecording = function (evId) {
+  hideRmContextMenu();
+  const ev = evAllItems.find((x) => x.id === evId);
+  if (!ev) return;
+  if (!ev.recording) {
+    alert('未找到该快照对应的录像文件（可能已被清理或删除）。');
+    return;
+  }
+  const rec = ev.recording;
+  $('rmPlayerTitle').textContent = `${ev.device_name} · ${ev.created_at}`;
+  $('rmPlayerInfo').textContent = `关联录像：${rec.started_at} · ${formatDurationHms(rec.duration)} · ${rec.size_text}${rec.locked ? ' · 🔒 已锁定' : ''}`;
+  const url = `${rec.file_url}?token=${encodeURIComponent(token)}`;
+  $('rmPlayerDownload').href = url;
+  const v = $('rmPlayerVideo');
+  v.src = url;
+  v.onloadedmetadata = () => {
+    const off = Number(rec.offset_sec || 0);
+    if (off > 2 && v.duration && off < v.duration - 1) {
+      v.currentTime = Math.max(0, off - 2);
+    }
+    v.play().catch(() => {});
+  };
+  $('rmPlayerModal').classList.remove('hidden');
+};
+
+function downloadSelectedSnapshots() {
+  const selected = evVisibleItems.filter((e) => evSelectedIds.has(e.id) && e.snapshot_url);
+  if (!selected.length) return;
+  selected.forEach((ev, i) => {
+    setTimeout(() => {
+      const a = document.createElement('a');
+      a.href = ev.snapshot_url;
+      a.download = `${ev.device_name}_${(ev.created_at || '').replace(/[: ]/g, '-')}.jpg`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }, i * 200);
+  });
+}
+
+async function runEvBatchAction(action) {
+  hideRmContextMenu();
+  const ids = [...evSelectedIds];
+  if (!ids.length) return;
+  if (action === 'play') {
+    playEvRecording(ids[0]);
+    return;
+  }
+  if (action === 'download') {
+    downloadSelectedSnapshots();
+    return;
+  }
+  if (action === 'delete') {
+    if (!confirm(`确定删除选中的 ${ids.length} 张移动侦测快照吗？（不会删除对应的录像文件）`)) return;
+    try {
+      await api('/api/v1/events/batch', { method: 'POST', body: JSON.stringify({ action: 'delete', ids }) });
+      evSelectedIds.clear();
+      evAnchorIndex = -1;
+      await loadEvents();
+    } catch (e) {
+      alert(e.message);
+    }
+  }
+}
+
+async function runEvScopeDelete(scope, label) {
+  hideRmContextMenu();
+  if (!confirm(`确定删除【${label}】内的全部移动侦测快照吗？（不会删除对应的录像文件）`)) return;
+  try {
+    await api('/api/v1/events/batch', { method: 'POST', body: JSON.stringify({ action: 'delete', scope }) });
+    evSelectedIds.clear();
+    evAnchorIndex = -1;
+    await loadEvents();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function loadEvFiles() {
+  const params = [];
+  if (evFilterDate) params.push(`date=${encodeURIComponent(evFilterDate)}`);
+  if (evFilterPeriod) params.push(`period=${encodeURIComponent(evFilterPeriod)}`);
+  const devId = $('evDeviceFilter') ? $('evDeviceFilter').value : '';
+  if (devId) params.push(`device_id=${encodeURIComponent(devId)}`);
+  const q = params.length ? `?${params.join('&')}` : '';
+  const data = await api(`/api/v1/events${q}`);
+  evAllItems = data.list || [];
+  evSelectedIds.clear();
+  evAnchorIndex = -1;
+  renderEvGrid();
+}
+
+async function loadEvents() {
+  const devId = $('evDeviceFilter') ? $('evDeviceFilter').value : '';
+  const q = devId ? `?device_id=${encodeURIComponent(devId)}` : '';
+  evTreeData = await api(`/api/v1/events/tree${q}`);
+  if (evExpandedDates.size === 0 && evTreeData.days && evTreeData.days.length > 0) {
+    evExpandedDates.add(evTreeData.days[0].date);
+    if (!evFilterDate) evFilterDate = evTreeData.days[0].date;
+  }
+  renderEvDateTree();
+  await loadEvFiles();
 }
 
 function renderTimeSyncStatus(info) {
@@ -1122,12 +1499,44 @@ $('btnSaveDev').onclick = async () => {
 };
 
 $('btnLoadRecs').onclick = loadRecordings;
-$('btnLoadEvents').onclick = loadEvents;
-$('btnClearEvents').onclick = async () => {
-  if (!confirm('确定清空全部事件记录？')) return;
-  await api('/api/v1/events', { method: 'DELETE' });
-  await loadEvents();
+$('evBtnPlay').onclick = () => runEvBatchAction('play');
+$('evBtnDownload').onclick = () => runEvBatchAction('download');
+$('evBtnDeleteMenu').onclick = (e) => {
+  e.stopPropagation();
+  const menu = $('evDeleteMenu');
+  const isOpen = !menu.classList.contains('hidden');
+  hideRmContextMenu();
+  if (!isOpen) menu.classList.remove('hidden');
 };
+$('evDelSelected').onclick = () => runEvBatchAction('delete');
+$('evDelCategory').onclick = () => {
+  const devId = Number($('evDeviceFilter').value || 0);
+  const label = !evFilterDate
+    ? '所有日期'
+    : (evFilterPeriod === 'am' ? `${evFilterDate} (00 - 12)` : (evFilterPeriod === 'pm' ? `${evFilterDate} (12 - 24)` : evFilterDate));
+  const scope = !evFilterDate
+    ? { all: true, device_id: devId || undefined }
+    : { date: evFilterDate, period: evFilterPeriod, device_id: devId || undefined };
+  runEvScopeDelete(scope, label);
+};
+$('evDelAll').onclick = () => runEvScopeDelete({ all: true }, '所有日期全部快照');
+$('evDeviceFilter').onchange = () => loadEvents();
+$('evBtnSort').onclick = () => {
+  evSortDesc = !evSortDesc;
+  $('evBtnSort').textContent = evSortDesc ? '↓ 最新优先' : '↑ 最早优先';
+  renderEvGrid();
+};
+$('evBtnRefresh').onclick = () => loadEvents();
+document.querySelectorAll('#evContextMenu .rm-ctx-item').forEach((btn) => {
+  btn.onclick = () => runEvBatchAction(btn.dataset.eact);
+});
+document.querySelectorAll('#evTreeContextMenu .rm-ctx-item').forEach((btn) => {
+  btn.onclick = () => {
+    if (!evTreeCtxTarget) return;
+    const { label, ...scope } = evTreeCtxTarget;
+    runEvScopeDelete(scope, label);
+  };
+});
 $('btnSaveSettings').onclick = async () => {
   try {
     await api('/api/v1/settings', {
@@ -1180,6 +1589,397 @@ $('btnChangePwd').onclick = async () => {
   }
 };
 
+// ============================================================
+// 录像管理界面（日期树 00-12 / 12-24 + Windows Ctrl/Shift 多选 + 右键菜单）
+// ============================================================
+let rmTreeData = { total: 0, days: [] };
+let rmExpandedDates = new Set();
+let rmFilterDate = '';   // '' = 所有日期
+let rmFilterPeriod = ''; // '' = 全天, 'am' = 00-12, 'pm' = 12-24
+let rmAllItems = [];
+let rmVisibleItems = [];
+let rmSelectedIds = new Set();
+let rmAnchorIndex = -1;
+let rmSortDesc = true;
+
+function formatDurationHms(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+let rmTreeCtxTarget = null; // { all, date, period, label }
+
+function hideRmContextMenu() {
+  const ids = ['rmContextMenu', 'rmTreeContextMenu', 'rmDeleteMenu', 'evContextMenu', 'evTreeContextMenu', 'evDeleteMenu'];
+  ids.forEach((id) => {
+    const el = $(id);
+    if (el) el.classList.add('hidden');
+  });
+}
+
+function updateRmSelectionUI() {
+  document.querySelectorAll('.rm-row').forEach((row) => {
+    const id = Number(row.dataset.recId);
+    row.classList.toggle('selected', rmSelectedIds.has(id));
+  });
+  const count = rmSelectedIds.size;
+  $('rmBtnPlay').disabled = count === 0;
+  $('rmBtnDownload').disabled = count === 0;
+  $('rmBtnLock').disabled = count === 0;
+  $('rmBtnUnlock').disabled = count === 0;
+  if ($('rmDelSelected')) $('rmDelSelected').disabled = count === 0;
+  const statusEl = $('rmFooterStatus');
+  if (statusEl) {
+    statusEl.textContent = count > 0
+      ? `共 ${rmVisibleItems.length} 个项目 · 已选择 ${count} 个`
+      : `${rmVisibleItems.length} 个项目`;
+  }
+}
+
+function renderRmDateTree() {
+  const box = $('rmDateTree');
+  if (!box) return;
+  let html = `
+    <div class="rm-tree-row ${!rmFilterDate ? 'active' : ''}"
+         onclick="selectRmTree('', '')"
+         oncontextmenu="handleRmTreeContextMenu('', '', event)">
+      <span class="rm-tree-left"><span>所有日期</span></span>
+      <span class="rm-tree-count">${rmTreeData.total || 0}</span>
+    </div>
+  `;
+  for (const day of (rmTreeData.days || [])) {
+    const expanded = rmExpandedDates.has(day.date);
+    const isDateActive = rmFilterDate === day.date && !rmFilterPeriod;
+    html += `
+      <div class="rm-tree-row ${isDateActive ? 'active' : ''}"
+           onclick="selectRmTree('${day.date}', '')"
+           oncontextmenu="handleRmTreeContextMenu('${day.date}', '', event)">
+        <span class="rm-tree-left">
+          <span class="rm-tree-arrow" onclick="event.stopPropagation(); toggleRmDateExpand('${day.date}')">${expanded ? '▼' : '▶'}</span>
+          <span>${day.date}</span>
+        </span>
+        <span class="rm-tree-count">${day.total}</span>
+      </div>
+    `;
+    if (expanded) {
+      html += `
+        <div class="rm-tree-row sub ${rmFilterDate === day.date && rmFilterPeriod === 'am' ? 'active' : ''}"
+             onclick="selectRmTree('${day.date}', 'am')"
+             oncontextmenu="handleRmTreeContextMenu('${day.date}', 'am', event)">
+          <span>00 - 12</span>
+          <span class="rm-tree-count">${day.am}</span>
+        </div>
+        <div class="rm-tree-row sub ${rmFilterDate === day.date && rmFilterPeriod === 'pm' ? 'active' : ''}"
+             onclick="selectRmTree('${day.date}', 'pm')"
+             oncontextmenu="handleRmTreeContextMenu('${day.date}', 'pm', event)">
+          <span>12 - 24</span>
+          <span class="rm-tree-count">${day.pm}</span>
+        </div>
+      `;
+    }
+  }
+  box.innerHTML = html;
+}
+
+window.handleRmTreeContextMenu = function (dateStr, period, e) {
+  e.preventDefault();
+  e.stopPropagation();
+  hideRmContextMenu();
+  const label = !dateStr
+    ? '所有日期'
+    : (period === 'am' ? `${dateStr} (00 - 12)` : (period === 'pm' ? `${dateStr} (12 - 24)` : dateStr));
+  rmTreeCtxTarget = !dateStr ? { all: true, label } : { date: dateStr, period, label };
+
+  const menu = $('rmTreeContextMenu');
+  if (!menu) return;
+  menu.classList.remove('hidden');
+  const mw = menu.offsetWidth || 150;
+  const mh = menu.offsetHeight || 130;
+  const x = Math.min(e.clientX, window.innerWidth - mw - 8);
+  const y = Math.min(e.clientY, window.innerHeight - mh - 8);
+  menu.style.left = `${Math.max(8, x)}px`;
+  menu.style.top = `${Math.max(8, y)}px`;
+};
+
+async function runRmScopeAction(action, scope, label) {
+  hideRmContextMenu();
+  if (action === 'delete') {
+    if (!confirm(`确定删除【${label}】内的全部录像吗？（已锁定的录像将被自动跳过）`)) return;
+  }
+  try {
+    const res = await api('/api/v1/recordings/batch', {
+      method: 'POST',
+      body: JSON.stringify({ action, scope })
+    });
+    if (action === 'delete' && res.skipped_locked > 0) {
+      alert(`已删除 ${res.affected} 条录像，另有 ${res.skipped_locked} 条已锁定录像受保护未删除。`);
+    }
+    if (action === 'delete') {
+      rmSelectedIds.clear();
+      rmAnchorIndex = -1;
+    }
+    await loadRecordingManager();
+    refreshSystemInfo();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+window.toggleRmDateExpand = function (dateStr) {
+  if (rmExpandedDates.has(dateStr)) rmExpandedDates.delete(dateStr);
+  else rmExpandedDates.add(dateStr);
+  renderRmDateTree();
+};
+
+window.selectRmTree = function (dateStr, period) {
+  rmFilterDate = dateStr;
+  rmFilterPeriod = period;
+  if (dateStr) rmExpandedDates.add(dateStr);
+  renderRmDateTree();
+  loadRmFiles();
+};
+
+function renderRmFileList() {
+  const box = $('rmFileList');
+  if (!box) return;
+  const kw = ($('rmSearch') ? $('rmSearch').value : '').trim().toLowerCase();
+  let items = rmAllItems.filter((r) => {
+    if (!kw) return true;
+    return (r.device_name || '').toLowerCase().includes(kw) || (r.started_at || '').includes(kw);
+  });
+  items.sort((a, b) => rmSortDesc
+    ? (b.started_at || '').localeCompare(a.started_at || '') || (b.id - a.id)
+    : (a.started_at || '').localeCompare(b.started_at || '') || (a.id - b.id));
+  rmVisibleItems = items;
+
+  // Keep only visible IDs in selection
+  const visSet = new Set(items.map((r) => r.id));
+  [...rmSelectedIds].forEach((id) => { if (!visSet.has(id)) rmSelectedIds.delete(id); });
+
+  if (!items.length) {
+    box.innerHTML = '<div style="padding:40px;text-align:center;color:#64748b;font-size:13px;">该条件下暂无录像文件</div>';
+    updateRmSelectionUI();
+    return;
+  }
+
+  box.innerHTML = items.map((r, idx) => {
+    const timeText = rmFilterDate ? (r.started_at || '').slice(11) : (r.started_at || '');
+    const lockTag = r.locked ? '<span class="rm-lock-tag">🔒 已锁定</span>' : '';
+    const typeCls = r.type === 'motion' ? 'motion' : 'auto';
+    return `
+      <div class="rm-row ${rmSelectedIds.has(r.id) ? 'selected' : ''}"
+           data-rec-id="${r.id}"
+           data-idx="${idx}"
+           onclick="handleRmRowClick(${idx}, ${r.id}, event)"
+           ondblclick="playRmRecording(${r.id})"
+           oncontextmenu="handleRmContextMenu(${idx}, ${r.id}, event)">
+        <div class="rm-row-left">
+          <div class="rm-thumb" title="点击播放">
+            <span class="rm-thumb-type ${typeCls}"></span>
+            <button type="button" class="rm-play-tri" onclick="event.stopPropagation(); playRmRecording(${r.id})" title="播放录像">▶</button>
+          </div>
+          <div class="rm-meta">
+            <div class="rm-cam-title"><span>${r.device_name}</span>${lockTag}</div>
+            <div class="rm-time-sub">${timeText}</div>
+          </div>
+        </div>
+        <div class="rm-row-right">
+          <div class="rm-dur-size">${formatDurationHms(r.duration)} (${r.size_text})</div>
+          <div class="rm-host-sub">[本地主机]</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+  updateRmSelectionUI();
+}
+
+window.handleRmRowClick = function (idx, id, e) {
+  hideRmContextMenu();
+  if (e.shiftKey && rmAnchorIndex >= 0 && rmAnchorIndex < rmVisibleItems.length) {
+    if (!e.ctrlKey && !e.metaKey) rmSelectedIds.clear();
+    const start = Math.min(rmAnchorIndex, idx);
+    const end = Math.max(rmAnchorIndex, idx);
+    for (let i = start; i <= end; i++) {
+      rmSelectedIds.add(rmVisibleItems[i].id);
+    }
+  } else if (e.ctrlKey || e.metaKey) {
+    if (rmSelectedIds.has(id)) rmSelectedIds.delete(id);
+    else rmSelectedIds.add(id);
+    rmAnchorIndex = idx;
+  } else {
+    rmSelectedIds.clear();
+    rmSelectedIds.add(id);
+    rmAnchorIndex = idx;
+  }
+  updateRmSelectionUI();
+};
+
+window.handleRmContextMenu = function (idx, id, e) {
+  e.preventDefault();
+  e.stopPropagation();
+  if (!rmSelectedIds.has(id)) {
+    rmSelectedIds.clear();
+    rmSelectedIds.add(id);
+    rmAnchorIndex = idx;
+    updateRmSelectionUI();
+  }
+  const menu = $('rmContextMenu');
+  if (!menu) return;
+  const playItem = menu.querySelector('[data-act="play"]');
+  if (playItem) playItem.disabled = rmSelectedIds.size === 0;
+  menu.classList.remove('hidden');
+  const mw = menu.offsetWidth || 160;
+  const mh = menu.offsetHeight || 190;
+  const x = Math.min(e.clientX, window.innerWidth - mw - 8);
+  const y = Math.min(e.clientY, window.innerHeight - mh - 8);
+  menu.style.left = `${Math.max(8, x)}px`;
+  menu.style.top = `${Math.max(8, y)}px`;
+};
+
+window.playRmRecording = function (id) {
+  hideRmContextMenu();
+  const rec = rmAllItems.find((r) => r.id === id);
+  if (!rec) return;
+  $('rmPlayerTitle').textContent = `${rec.device_name} · ${rec.started_at}`;
+  $('rmPlayerInfo').textContent = `${rec.type === 'motion' ? '移动侦测录像' : '连续录像'} · ${formatDurationHms(rec.duration)} · ${rec.size_text}${rec.locked ? ' · 🔒 已锁定' : ''}`;
+  const url = `${rec.file_url}?token=${encodeURIComponent(token)}`;
+  $('rmPlayerDownload').href = url;
+  const v = $('rmPlayerVideo');
+  v.src = url;
+  $('rmPlayerModal').classList.remove('hidden');
+  v.play().catch(() => {});
+};
+
+function closeRmPlayer() {
+  const v = $('rmPlayerVideo');
+  if (v) {
+    try { v.pause(); v.removeAttribute('src'); v.load(); } catch {}
+  }
+  const m = $('rmPlayerModal');
+  if (m) m.classList.add('hidden');
+}
+
+function downloadSelectedRecordings() {
+  const selected = rmVisibleItems.filter((r) => rmSelectedIds.has(r.id));
+  if (!selected.length) return;
+  selected.forEach((rec, i) => {
+    setTimeout(() => {
+      const a = document.createElement('a');
+      a.href = `${rec.file_url}?token=${encodeURIComponent(token)}`;
+      a.download = `${rec.device_name}_${(rec.started_at || '').replace(/[: ]/g, '-')}.mp4`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }, i * 250);
+  });
+}
+
+async function runRmBatchAction(action) {
+  hideRmContextMenu();
+  const ids = [...rmSelectedIds];
+  if (!ids.length) return;
+  if (action === 'play') {
+    playRmRecording(ids[0]);
+    return;
+  }
+  if (action === 'download') {
+    downloadSelectedRecordings();
+    return;
+  }
+  if (action === 'delete') {
+    if (!confirm(`确定删除选中的 ${ids.length} 条录像吗？（已锁定的录像将被自动跳过）`)) return;
+  }
+  try {
+    const res = await api('/api/v1/recordings/batch', {
+      method: 'POST',
+      body: JSON.stringify({ action, ids })
+    });
+    if (action === 'delete' && res.skipped_locked > 0) {
+      alert(`已删除 ${res.affected} 条录像，另有 ${res.skipped_locked} 条已锁定录像受保护未删除。`);
+    }
+    if (action === 'delete') {
+      rmSelectedIds.clear();
+      rmAnchorIndex = -1;
+    }
+    await loadRecordingManager();
+    refreshSystemInfo();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function loadRmFiles() {
+  const params = [];
+  if (rmFilterDate) params.push(`date=${encodeURIComponent(rmFilterDate)}`);
+  if (rmFilterPeriod) params.push(`period=${encodeURIComponent(rmFilterPeriod)}`);
+  const q = params.length ? `?${params.join('&')}` : '';
+  rmAllItems = await api(`/api/v1/recordings${q}`);
+  rmSelectedIds.clear();
+  rmAnchorIndex = -1;
+  renderRmFileList();
+}
+
+async function loadRecordingManager() {
+  rmTreeData = await api('/api/v1/recordings/tree');
+  if (rmExpandedDates.size === 0 && rmTreeData.days && rmTreeData.days.length > 0) {
+    rmExpandedDates.add(rmTreeData.days[0].date);
+    if (!rmFilterDate) rmFilterDate = rmTreeData.days[0].date;
+  }
+  renderRmDateTree();
+  await loadRmFiles();
+}
+
+// Recording Manager button & context menu bindings
+$('rmBtnPlay').onclick = () => runRmBatchAction('play');
+$('rmBtnDownload').onclick = () => runRmBatchAction('download');
+$('rmBtnLock').onclick = () => runRmBatchAction('lock');
+$('rmBtnUnlock').onclick = () => runRmBatchAction('unlock');
+$('rmBtnDeleteMenu').onclick = (e) => {
+  e.stopPropagation();
+  const menu = $('rmDeleteMenu');
+  const isOpen = !menu.classList.contains('hidden');
+  hideRmContextMenu();
+  if (!isOpen) menu.classList.remove('hidden');
+};
+$('rmDelSelected').onclick = () => runRmBatchAction('delete');
+$('rmDelCategory').onclick = () => {
+  const label = !rmFilterDate
+    ? '所有日期'
+    : (rmFilterPeriod === 'am' ? `${rmFilterDate} (00 - 12)` : (rmFilterPeriod === 'pm' ? `${rmFilterDate} (12 - 24)` : rmFilterDate));
+  const scope = !rmFilterDate ? { all: true } : { date: rmFilterDate, period: rmFilterPeriod };
+  runRmScopeAction('delete', scope, label);
+};
+$('rmDelAll').onclick = () => runRmScopeAction('delete', { all: true }, '所有日期全部录像');
+document.querySelectorAll('#rmTreeContextMenu .rm-ctx-item').forEach((btn) => {
+  btn.onclick = () => {
+    if (!rmTreeCtxTarget) return;
+    const { label, ...scope } = rmTreeCtxTarget;
+    runRmScopeAction(btn.dataset.tact, scope, label);
+  };
+});
+$('rmBtnRefresh').onclick = () => loadRecordingManager();
+$('rmBtnSort').onclick = () => {
+  rmSortDesc = !rmSortDesc;
+  $('rmBtnSort').textContent = rmSortDesc ? '↓ 最新优先' : '↑ 最早优先';
+  renderRmFileList();
+};
+$('rmSearch').oninput = () => renderRmFileList();
+$('rmPlayerClose').onclick = closeRmPlayer;
+$('rmPlayerModal').onclick = (e) => { if (e.target === $('rmPlayerModal')) closeRmPlayer(); };
+document.querySelectorAll('#rmContextMenu .rm-ctx-item').forEach((btn) => {
+  btn.onclick = () => runRmBatchAction(btn.dataset.act);
+});
+window.addEventListener('click', hideRmContextMenu);
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    hideRmContextMenu();
+    closeRmPlayer();
+  }
+});
+
 document.querySelectorAll('.nav-item').forEach((btn) => {
   btn.onclick = async () => {
     document.querySelectorAll('.nav-item').forEach((b) => b.classList.remove('active'));
@@ -1187,9 +1987,12 @@ document.querySelectorAll('.nav-item').forEach((btn) => {
     const tab = btn.dataset.tab;
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.add('hidden'));
     $(`tab-${tab}`).classList.remove('hidden');
+    hideRmContextMenu();
     if (tab !== 'playback') stopAllPbSlots();
+    if (tab !== 'recordings' && tab !== 'events') closeRmPlayer();
     if (tab === 'live') { await loadDevices(); renderLiveGrid(); }
     if (tab === 'playback') { await loadRecordings(); setTimeout(drawWebTimeline, 50); }
+    if (tab === 'recordings') await loadRecordingManager();
     if (tab === 'events') await loadEvents();
     if (tab === 'devices') await loadDevices();
     if (tab === 'settings') await loadSettings();

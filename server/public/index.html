@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FnCam NVR · 飞牛监控控制台</title>
-  <link rel="stylesheet" href="/style.css?v=20261130b" />
+  <link rel="stylesheet" href="/style.css?v=20261130f" />
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
 </head>
 <body>
@@ -34,7 +34,8 @@
       <nav class="nav">
         <button class="nav-item active" data-tab="live">📺 实时观看</button>
         <button class="nav-item" data-tab="playback">🎞 时间轴录像回放</button>
-        <button class="nav-item" data-tab="events">🔔 移动侦测事件</button>
+        <button class="nav-item" data-tab="recordings">📁 录像管理</button>
+        <button class="nav-item" data-tab="events">📷 移动侦测快照</button>
         <button class="nav-item" data-tab="devices">📹 摄像机管理</button>
         <button class="nav-item" data-tab="settings">⚙ 系统与存储设置</button>
       </nav>
@@ -155,17 +156,82 @@
         </div>
       </section>
 
-      <!-- 移动侦测事件 -->
-      <section id="tab-events" class="tab-panel hidden">
-        <div class="panel-header">
-          <h2>移动侦测事件</h2>
-          <div class="toolbar">
-            <input id="evDate" type="date" class="input inline" />
-            <button id="btnLoadEvents" class="btn primary">刷新</button>
-            <button id="btnClearEvents" class="btn danger">清空事件</button>
+      <!-- 录像管理 -->
+      <section id="tab-recordings" class="tab-panel rm-fullscreen-tab hidden">
+        <div class="rm-shell">
+          <div class="rm-toolbar">
+            <div class="rm-toolbar-left">
+              <button id="rmBtnPlay" class="nvr-ctrl-btn primary" type="button" disabled>▶ 播放</button>
+              <button id="rmBtnDownload" class="nvr-ctrl-btn" type="button" disabled>⬇ 下载</button>
+              <button id="rmBtnLock" class="nvr-ctrl-btn" type="button" disabled>🔒 锁定</button>
+              <button id="rmBtnUnlock" class="nvr-ctrl-btn" type="button" disabled>🔓 解锁</button>
+              <div class="rm-dropdown">
+                <button id="rmBtnDeleteMenu" class="nvr-ctrl-btn danger" type="button">🗑 删除 ▾</button>
+                <div id="rmDeleteMenu" class="rm-dropdown-menu hidden">
+                  <button id="rmDelSelected" type="button" class="rm-ctx-item" disabled>删除选择的项目</button>
+                  <button id="rmDelCategory" type="button" class="rm-ctx-item">删除此类别</button>
+                  <div class="rm-ctx-sep"></div>
+                  <button id="rmDelAll" type="button" class="rm-ctx-item danger">删除全部</button>
+                </div>
+              </div>
+            </div>
+            <div class="rm-toolbar-right">
+              <button id="rmBtnSort" class="nvr-ctrl-btn" type="button" title="切换时间排序">↓ 最新优先</button>
+              <input id="rmSearch" class="input inline rm-search" type="text" placeholder="搜索摄像机或时间..." />
+              <button id="rmBtnRefresh" class="nvr-icon-btn" type="button" title="刷新列表">↻</button>
+            </div>
+          </div>
+
+          <div class="rm-body">
+            <aside id="rmDateTree" class="rm-tree"></aside>
+            <div class="rm-list-col">
+              <div id="rmFileList" class="rm-list"></div>
+              <div class="rm-footer">
+                <span id="rmFooterStatus">0 个项目</span>
+                <span style="color:#64748b;font-size:11px;">提示：Ctrl 多选 · Shift 连选 · 右键打开操作菜单</span>
+              </div>
+            </div>
           </div>
         </div>
-        <div id="eventGrid" class="event-grid"></div>
+      </section>
+
+      <!-- 移动侦测快照（与录像管理一致：左侧日期树 + 右侧快照网格 + Windows多选 + 右键菜单 + 点击弹窗播放对应录像） -->
+      <section id="tab-events" class="tab-panel rm-fullscreen-tab hidden">
+        <div class="rm-shell">
+          <div class="rm-toolbar">
+            <div class="rm-toolbar-left">
+              <button id="evBtnPlay" class="nvr-ctrl-btn primary" type="button" disabled>▶ 播放录像</button>
+              <button id="evBtnDownload" class="nvr-ctrl-btn" type="button" disabled>⬇ 下载快照</button>
+              <div class="rm-dropdown">
+                <button id="evBtnDeleteMenu" class="nvr-ctrl-btn danger" type="button">🗑 删除 ▾</button>
+                <div id="evDeleteMenu" class="rm-dropdown-menu hidden">
+                  <button id="evDelSelected" type="button" class="rm-ctx-item" disabled>删除选择的快照</button>
+                  <button id="evDelCategory" type="button" class="rm-ctx-item">删除此类别</button>
+                  <div class="rm-ctx-sep"></div>
+                  <button id="evDelAll" type="button" class="rm-ctx-item danger">删除全部</button>
+                </div>
+              </div>
+            </div>
+            <div class="rm-toolbar-right">
+              <select id="evDeviceFilter" class="input inline rm-select">
+                <option value="">全部摄像机</option>
+              </select>
+              <button id="evBtnSort" class="nvr-ctrl-btn" type="button" title="切换时间排序">↓ 最新优先</button>
+              <button id="evBtnRefresh" class="nvr-icon-btn" type="button" title="刷新快照">↻</button>
+            </div>
+          </div>
+
+          <div class="rm-body">
+            <aside id="evDateTree" class="rm-tree"></aside>
+            <div class="rm-list-col">
+              <div id="eventGrid" class="ev-snap-grid"></div>
+              <div class="rm-footer">
+                <span id="evFooterStatus">0 张快照</span>
+                <span style="color:#64748b;font-size:11px;">提示：点击图片播放对应录像 · Ctrl 多选 · Shift 连选 · 右键打开操作菜单</span>
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- 摄像机管理 -->
@@ -377,6 +443,53 @@
     </div>
   </div>
 
-  <script src="/app.js?v=20261130b"></script>
+  <!-- 录像管理右键菜单 -->
+  <div id="rmContextMenu" class="rm-ctx-menu hidden">
+    <button type="button" class="rm-ctx-item" data-act="play">▶ 播放</button>
+    <button type="button" class="rm-ctx-item" data-act="download">⬇ 下载</button>
+    <div class="rm-ctx-sep"></div>
+    <button type="button" class="rm-ctx-item" data-act="lock">🔒 锁定</button>
+    <button type="button" class="rm-ctx-item" data-act="unlock">🔓 解锁</button>
+    <div class="rm-ctx-sep"></div>
+    <button type="button" class="rm-ctx-item danger" data-act="delete">🗑 删除</button>
+  </div>
+
+  <!-- 录像管理左侧日期树右键菜单 -->
+  <div id="rmTreeContextMenu" class="rm-ctx-menu hidden">
+    <button type="button" class="rm-ctx-item danger" data-tact="delete">🗑 删除</button>
+    <div class="rm-ctx-sep"></div>
+    <button type="button" class="rm-ctx-item" data-tact="lock">🔒 锁定</button>
+    <button type="button" class="rm-ctx-item" data-tact="unlock">🔓 解锁</button>
+  </div>
+
+  <!-- 移动侦测快照卡片右键菜单 -->
+  <div id="evContextMenu" class="rm-ctx-menu hidden">
+    <button type="button" class="rm-ctx-item" data-eact="play">▶ 播放对应录像</button>
+    <button type="button" class="rm-ctx-item" data-eact="download">⬇ 下载快照</button>
+    <div class="rm-ctx-sep"></div>
+    <button type="button" class="rm-ctx-item danger" data-eact="delete">🗑 删除</button>
+  </div>
+
+  <!-- 移动侦测快照左侧日期树右键菜单 -->
+  <div id="evTreeContextMenu" class="rm-ctx-menu hidden">
+    <button type="button" class="rm-ctx-item danger" data-etact="delete">🗑 删除此类别快照</button>
+  </div>
+
+  <!-- 录像单文件播放弹窗 -->
+  <div id="rmPlayerModal" class="modal hidden">
+    <div class="modal-card rm-player-card">
+      <div class="rm-player-head">
+        <strong id="rmPlayerTitle">录像播放</strong>
+        <button id="rmPlayerClose" class="nvr-mini-btn" type="button">✕ 关闭</button>
+      </div>
+      <video id="rmPlayerVideo" class="rm-player-video" controls autoplay playsinline></video>
+      <div class="rm-player-foot">
+        <span id="rmPlayerInfo" style="font-size:12px;color:#94a3b8;"></span>
+        <a id="rmPlayerDownload" class="btn small primary" download>下载此录像</a>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js?v=20261130e"></script>
 </body>
 </html>

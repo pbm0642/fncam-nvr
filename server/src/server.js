@@ -135,6 +135,7 @@ function presentRecording(rec) {
     size_text: store.formatSize(rec.size || 0),
     started_at: rec.started_at,
     ended_at: rec.ended_at || rec.started_at,
+    locked: Boolean(rec.locked),
     file_url: `/api/v1/recordings/${rec.id}/file`,
     play_url: `/api/v1/recordings/${rec.id}/play`
   };
@@ -473,17 +474,118 @@ async function handleRequest(req, res) {
         return ok(res, { dates: [...dateSet].sort() });
       }
 
-      // Recordings list
+      // Recording date tree (all dates with 00-12 / 12-24 counts)
+      if (pathname === '/api/v1/recordings/tree' && method === 'GET') {
+        const db = store.getDb();
+        const byDate = new Map();
+        let total = 0;
+        for (const r of db.recordings) {
+          if (r.status !== 'done') continue;
+          const s = r.started_at || '';
+          const d = s.slice(0, 10);
+          if (!d) continue;
+          const hr = parseInt(s.slice(11, 13), 10) || 0;
+          total++;
+          let entry = byDate.get(d);
+          if (!entry) {
+            entry = { date: d, total: 0, am: 0, pm: 0 };
+            byDate.set(d, entry);
+          }
+          entry.total++;
+          if (hr < 12) entry.am++;
+          else entry.pm++;
+        }
+        const days = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date));
+        return ok(res, { total, days });
+      }
+
+      // Batch recording actions (delete / lock / unlock) by ids OR by scope { all, date, period }
+      if (pathname === '/api/v1/recordings/batch' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const action = String(body.action || '');
+        const idSet = new Set((Array.isArray(body.ids) ? body.ids : []).map((x) => parseInt(x, 10)).filter((x) => x > 0));
+        const scope = body.scope && typeof body.scope === 'object' ? body.scope : null;
+        if (!idSet.size && !scope) return fail(res, '未选择任何录像', 400);
+
+        const matchesTarget = (rec) => {
+          if (rec.status !== 'done') return false;
+          if (idSet.size > 0) return idSet.has(rec.id);
+          if (!scope) return false;
+          if (scope.all) return true;
+          const s = rec.started_at || '';
+          const d = s.slice(0, 10);
+          if (scope.date && d !== scope.date) return false;
+          if (scope.period === 'am' || scope.period === 'pm') {
+            const hr = parseInt(s.slice(11, 13), 10) || 0;
+            if (scope.period === 'am' && hr >= 12) return false;
+            if (scope.period === 'pm' && hr < 12) return false;
+          }
+          return true;
+        };
+
+        const db = store.getDb();
+        let affected = 0;
+        let skippedLocked = 0;
+
+        if (action === 'lock' || action === 'unlock') {
+          const val = action === 'lock';
+          for (const rec of db.recordings) {
+            if (matchesTarget(rec)) {
+              rec.locked = val;
+              affected++;
+            }
+          }
+          store.saveDb();
+          return ok(res, { affected, skipped_locked: 0 }, val ? `已锁定 ${affected} 条录像` : `已解锁 ${affected} 条录像`);
+        }
+
+        if (action === 'delete') {
+          const kept = [];
+          for (const rec of db.recordings) {
+            if (matchesTarget(rec)) {
+              if (rec.locked) {
+                skippedLocked++;
+                kept.push(rec);
+              } else {
+                try { if (rec.file_path && fs.existsSync(rec.file_path)) fs.unlinkSync(rec.file_path); } catch {}
+                affected++;
+              }
+            } else {
+              kept.push(rec);
+            }
+          }
+          db.recordings = kept;
+          store.saveDb();
+          return ok(res, { affected, skipped_locked: skippedLocked }, `已删除 ${affected} 条录像`);
+        }
+
+        return fail(res, '不支持的操作类型', 400);
+      }
+
+      // Recordings list (supports single date, start_date~end_date cross-day, period=am|pm)
       if (pathname === '/api/v1/recordings' && method === 'GET') {
         const db = store.getDb();
         const date = urlObj.searchParams.get('date') || '';
+        const startDate = urlObj.searchParams.get('start_date') || '';
+        const endDate = urlObj.searchParams.get('end_date') || '';
+        const period = urlObj.searchParams.get('period') || '';
         const deviceId = parseInt(urlObj.searchParams.get('device_id') || '0', 10);
         const list = db.recordings
           .filter((r) => r.status === 'done')
-          .filter((r) => (!date || (r.started_at || '').startsWith(date)))
+          .filter((r) => {
+            const d = (r.started_at || '').slice(0, 10);
+            if (startDate && endDate) return d >= startDate && d <= endDate;
+            if (date) return d === date;
+            return true;
+          })
+          .filter((r) => {
+            if (!period) return true;
+            const hr = parseInt((r.started_at || '').slice(11, 13), 10) || 0;
+            return period === 'am' ? hr < 12 : hr >= 12;
+          })
           .filter((r) => (!deviceId || r.device_id === deviceId))
           .sort((a, b) => b.id - a.id)
-          .slice(0, 500)
+          .slice(0, 2000)
           .map(presentRecording);
         return ok(res, list);
       }
@@ -529,26 +631,150 @@ async function handleRequest(req, res) {
         return ok(res, null, '录像已删除');
       }
 
-      // Events list
+      // Events date tree (all dates with 00-12 / 12-24 counts)
+      if (pathname === '/api/v1/events/tree' && method === 'GET') {
+        const db = store.getDb();
+        const deviceId = parseInt(urlObj.searchParams.get('device_id') || '0', 10);
+        const byDate = new Map();
+        let total = 0;
+        for (const e of db.events) {
+          if (deviceId && e.device_id !== deviceId) continue;
+          const s = e.created_at || '';
+          const d = s.slice(0, 10);
+          if (!d) continue;
+          const hr = parseInt(s.slice(11, 13), 10) || 0;
+          total++;
+          let entry = byDate.get(d);
+          if (!entry) {
+            entry = { date: d, total: 0, am: 0, pm: 0 };
+            byDate.set(d, entry);
+          }
+          entry.total++;
+          if (hr < 12) entry.am++;
+          else entry.pm++;
+        }
+        const days = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date));
+        return ok(res, { total, days });
+      }
+
+      // Batch delete events (by ids OR scope { all, date, period, device_id })
+      if (pathname === '/api/v1/events/batch' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const action = String(body.action || '');
+        if (action !== 'delete') return fail(res, '不支持的操作类型', 400);
+        const idSet = new Set((Array.isArray(body.ids) ? body.ids : []).map((x) => parseInt(x, 10)).filter((x) => x > 0));
+        const scope = body.scope && typeof body.scope === 'object' ? body.scope : null;
+        if (!idSet.size && !scope) return fail(res, '未选择任何快照', 400);
+
+        const matchesEvent = (ev) => {
+          if (idSet.size > 0) return idSet.has(ev.id);
+          if (!scope) return false;
+          if (scope.device_id && ev.device_id !== Number(scope.device_id)) return false;
+          if (scope.all) return true;
+          const s = ev.created_at || '';
+          const d = s.slice(0, 10);
+          if (scope.date && d !== scope.date) return false;
+          if (scope.period === 'am' || scope.period === 'pm') {
+            const hr = parseInt(s.slice(11, 13), 10) || 0;
+            if (scope.period === 'am' && hr >= 12) return false;
+            if (scope.period === 'pm' && hr < 12) return false;
+          }
+          return true;
+        };
+
+        const db = store.getDb();
+        let affected = 0;
+        const kept = [];
+        for (const ev of db.events) {
+          if (matchesEvent(ev)) {
+            if (ev.snapshot_url) {
+              const snapPath = path.join(config.snapshotsDir, path.basename(ev.snapshot_url));
+              try { if (fs.existsSync(snapPath)) fs.unlinkSync(snapPath); } catch {}
+            }
+            affected++;
+          } else {
+            kept.push(ev);
+          }
+        }
+        db.events = kept;
+        store.saveDb();
+        return ok(res, { affected }, `已删除 ${affected} 张快照`);
+      }
+
+      // Events list (with period filter & matched recording metadata)
       if (pathname === '/api/v1/events' && method === 'GET') {
         const db = store.getDb();
         const date = urlObj.searchParams.get('date') || '';
+        const period = urlObj.searchParams.get('period') || '';
         const deviceId = parseInt(urlObj.searchParams.get('device_id') || '0', 10);
+
+        // Pre-index done recordings by device_id for fast matching
+        const recsByDev = new Map();
+        for (const r of db.recordings) {
+          if (r.status !== 'done') continue;
+          const sMs = Date.parse((r.started_at || '').replace(' ', 'T')) || 0;
+          const eMs = Math.max(sMs + (Number(r.duration) || 1) * 1000, Date.parse((r.ended_at || '').replace(' ', 'T')) || sMs);
+          if (!recsByDev.has(r.device_id)) recsByDev.set(r.device_id, []);
+          recsByDev.get(r.device_id).push({ rec: r, sMs, eMs });
+        }
+
+        const findMatchedRec = (ev) => {
+          const list = recsByDev.get(ev.device_id);
+          if (!list || !list.length) return null;
+          const evMs = Date.parse((ev.created_at || '').replace(' ', 'T')) || 0;
+          if (!evMs) return null;
+          let hit = list.find((item) => evMs >= item.sMs - 5000 && evMs <= item.eMs + 5000);
+          if (!hit) {
+            let bestDiff = 30001;
+            for (const item of list) {
+              const diff = Math.abs(item.sMs - evMs);
+              if (diff < bestDiff) {
+                bestDiff = diff;
+                hit = item;
+              }
+            }
+          }
+          if (!hit) return null;
+          const offsetSec = Math.max(0, Math.floor((evMs - hit.sMs) / 1000));
+          return {
+            id: hit.rec.id,
+            file_url: `/api/v1/recordings/${hit.rec.id}/file`,
+            started_at: hit.rec.started_at,
+            duration: hit.rec.duration || 0,
+            size_text: store.formatSize(hit.rec.size || 0),
+            type: hit.rec.type,
+            locked: Boolean(hit.rec.locked),
+            offset_sec: offsetSec
+          };
+        };
+
         const filtered = db.events
           .filter((e) => (!date || (e.created_at || '').startsWith(date)))
+          .filter((e) => {
+            if (!period) return true;
+            const hr = parseInt((e.created_at || '').slice(11, 13), 10) || 0;
+            return period === 'am' ? hr < 12 : hr >= 12;
+          })
           .filter((e) => (!deviceId || e.device_id === deviceId))
           .sort((a, b) => b.id - a.id);
+
         return ok(res, {
-          list: filtered.slice(0, 200),
+          list: filtered.slice(0, 1000).map((ev) => Object.assign({}, ev, { recording: findMatchedRec(ev) })),
           total: filtered.length
         });
       }
 
       if (pathname === '/api/v1/events' && method === 'DELETE') {
         const db = store.getDb();
+        for (const ev of db.events) {
+          if (ev.snapshot_url) {
+            const snapPath = path.join(config.snapshotsDir, path.basename(ev.snapshot_url));
+            try { if (fs.existsSync(snapPath)) fs.unlinkSync(snapPath); } catch {}
+          }
+        }
         db.events = [];
         store.saveDb();
-        return ok(res, null, '已清空事件');
+        return ok(res, null, '已清空快照');
       }
 
       // Settings
