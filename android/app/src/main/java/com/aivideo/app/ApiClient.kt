@@ -29,10 +29,15 @@ object ApiClient {
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val dateTimeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
 
-    fun createOkHttpClient(ignoreSsl: Boolean, token: String = ""): OkHttpClient {
+    fun createOkHttpClient(
+        ignoreSsl: Boolean,
+        token: String = "",
+        connectTimeoutSec: Long = 12,
+        readTimeoutSec: Long = 35
+    ): OkHttpClient {
         val builder = OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
+            .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
 
         if (token.isNotBlank()) {
@@ -138,6 +143,29 @@ object ApiClient {
                 throw ApiException(json.optString("message", "请求失败 ($code)"), code)
             }
             json.opt("data")
+        }
+    }
+
+    suspend fun checkSession(
+        baseUrl: String,
+        token: String,
+        ignoreSsl: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || token.isBlank()) return@withContext false
+        try {
+            val client = createOkHttpClient(ignoreSsl, token, connectTimeoutSec = 3, readTimeoutSec = 3)
+            val req = Request.Builder()
+                .url(resolveApiUrl(baseUrl, "/api/v1/auth/me"))
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false
+                val text = resp.body?.string().orEmpty()
+                val json = JSONObject(text)
+                json.optInt("code", -1) == 0
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 

@@ -15,7 +15,7 @@
             android:layout_height="wrap_content"
             android:orientation="vertical">
 
-            <!-- 顶部深蓝品牌区（仿 DS cam） -->
+            <!-- 顶部深蓝品牌区 -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="190dp"

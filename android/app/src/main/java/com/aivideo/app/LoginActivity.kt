@@ -31,14 +31,6 @@ class LoginActivity : AppCompatActivity() {
         val forceLogin = intent.getBooleanExtra(EXTRA_FORCE_LOGIN, false)
         val existingAccount = SessionPrefs.getCurrentAccount(this)
         val existingToken = SessionPrefs.getToken(this)
-        if (!forceLogin &&
-            SessionPrefs.isRememberLogin(this) &&
-            existingAccount != null &&
-            existingToken.isNotBlank()
-        ) {
-            enterMultiView()
-            return
-        }
 
         setContentView(R.layout.activity_login)
 
@@ -75,6 +67,28 @@ class LoginActivity : AppCompatActivity() {
                 true
             } else {
                 false
+            }
+        }
+
+        // 启动时先检测上次服务器是否连通，不通则停留在登录页提示检查网络
+        if (!forceLogin &&
+            SessionPrefs.isRememberLogin(this) &&
+            existingAccount != null &&
+            existingToken.isNotBlank()
+        ) {
+            setLoading(true)
+            lifecycleScope.launch {
+                val reachable = ApiClient.checkSession(
+                    baseUrl = existingAccount.normalizedBaseUrl(),
+                    token = existingToken,
+                    ignoreSsl = SessionPrefs.isIgnoreSsl(this@LoginActivity)
+                )
+                setLoading(false)
+                if (reachable) {
+                    enterMultiView()
+                } else {
+                    Toast.makeText(this@LoginActivity, "无法连接，请检查网络", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }

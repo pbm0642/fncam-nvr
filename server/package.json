@@ -1,7 +1,7 @@
 {
   "name": "fncam-nvr",
   "version": "1.0.0",
-  "description": "FnCam NVR for fnOS (Synology Surveillance Station & DS cam style)",
+  "description": "FnCam NVR for fnOS (Web Console & Android Client)",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js"

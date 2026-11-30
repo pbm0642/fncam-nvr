@@ -2,11 +2,16 @@ package com.aivideo.app
 
 import android.app.DatePickerDialog
 import android.app.DownloadManager
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -23,8 +28,10 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.annotation.OptIn
+import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.GravityCompat
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.lifecycleScope
@@ -54,6 +61,8 @@ class MultiViewActivity : AppCompatActivity() {
         val rootView: View,
         val tvName: TextView,
         val playerView: PlayerView,
+        val llPlaceholder: View,
+        val ivNoVideo: ImageView,
         val tvStatus: TextView,
         val tvBadge: TextView,
         val player: ExoPlayer,
@@ -71,6 +80,8 @@ class MultiViewActivity : AppCompatActivity() {
     private lateinit var btnPlayPause: ImageView
     private lateinit var btnSpeed: TextView
     private lateinit var btnLive: TextView
+    private lateinit var btnNextEvent: View
+    private lateinit var btnForward10: View
     private lateinit var ivBottomAspect: ImageView
     private lateinit var tvDrawerUser: TextView
     private lateinit var tvDrawerHost: TextView
@@ -87,6 +98,20 @@ class MultiViewActivity : AppCompatActivity() {
     private var showInfoBar: Boolean = true
     private var keepAspectRatio: Boolean = true
     private var singleFullscreenDeviceId: Int? = null
+    private var isInPip: Boolean = false
+    private var prePipFullscreenDeviceId: Int? = null
+    private var pipCameraIndex: Int = 0
+    private var isPipMuted: Boolean = true
+
+    private val pipReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_PIP_PREV -> switchPipCamera(-1)
+                ACTION_PIP_NEXT -> switchPipCamera(+1)
+                ACTION_PIP_MUTE -> togglePipMute()
+            }
+        }
+    }
 
     private val slots = mutableListOf<CameraSlot>()
     private var focusedDeviceId: Int? = null
@@ -103,6 +128,7 @@ class MultiViewActivity : AppCompatActivity() {
     private var tickerJob: Job? = null
 
     private val timeOnlyFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val dateTimeBubbleFormat = SimpleDateFormat("MM/dd HH:mm:ss", Locale.getDefault())
     private val dateOnlyFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -131,9 +157,20 @@ class MultiViewActivity : AppCompatActivity() {
         setupTimelineControls()
         setupDrawer()
         setupBackNavigation()
+        registerPipReceiver()
+        updateLiveButtonStates()
 
         loadInitialData()
         startTicker()
+    }
+
+    private fun registerPipReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(ACTION_PIP_PREV)
+            addAction(ACTION_PIP_NEXT)
+            addAction(ACTION_PIP_MUTE)
+        }
+        ContextCompat.registerReceiver(this, pipReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     private fun bindViews() {
@@ -147,6 +184,8 @@ class MultiViewActivity : AppCompatActivity() {
         btnPlayPause = findViewById(R.id.btnPlayPause)
         btnSpeed = findViewById(R.id.btnSpeed)
         btnLive = findViewById(R.id.btnLive)
+        btnNextEvent = findViewById(R.id.btnNextEvent)
+        btnForward10 = findViewById(R.id.btnForward10)
         ivBottomAspect = findViewById(R.id.ivBottomAspect)
         tvDrawerUser = findViewById(R.id.tvDrawerUser)
         tvDrawerHost = findViewById(R.id.tvDrawerHost)
@@ -185,6 +224,7 @@ class MultiViewActivity : AppCompatActivity() {
     }
 
     private fun setupTimelineControls() {
+        timelineRuler.onZoomChanged = { }
         timelineRuler.onScrubbing = { epochSec ->
             currentEpochSec = epochSec
             updateTimeBubble(epochSec)
@@ -232,18 +272,10 @@ class MultiViewActivity : AppCompatActivity() {
             if (nowSec - target <= 3) switchToLive() else seekAllToEpoch(target)
         }
         findViewById<View>(R.id.btnZoomIn).setOnClickListener {
-            if (timelineRuler.zoomIn()) {
-                Toast.makeText(this, "时间刻度: ${timelineRuler.currentZoomLabel()}", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, "已是最大刻度 (1 分钟)", Toast.LENGTH_SHORT).show()
-            }
+            timelineRuler.zoomIn()
         }
         findViewById<View>(R.id.btnZoomOut).setOnClickListener {
-            if (timelineRuler.zoomOut()) {
-                Toast.makeText(this, "时间刻度: ${timelineRuler.currentZoomLabel()}", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, "已是最小刻度 (8 小时)", Toast.LENGTH_SHORT).show()
-            }
+            timelineRuler.zoomOut()
         }
         findViewById<View>(R.id.btnBottomPlayback).setOnClickListener {
             showRecordingsDialog(downloadMode = false)
@@ -501,21 +533,23 @@ class MultiViewActivity : AppCompatActivity() {
             val cellView = inflater.inflate(R.layout.item_camera_cell, cameraGrid, false)
             val tvName = cellView.findViewById<TextView>(R.id.tvCameraName)
             val playerView = cellView.findViewById<PlayerView>(R.id.playerView)
+            val llPlaceholder = cellView.findViewById<View>(R.id.llCellPlaceholder)
+            val ivNoVideo = cellView.findViewById<ImageView>(R.id.ivCellNoVideo)
             val tvStatus = cellView.findViewById<TextView>(R.id.tvCellStatus)
             val tvBadge = cellView.findViewById<TextView>(R.id.tvCellBadge)
 
             tvName.text = device.name
-            tvName.visibility = if (showInfoBar) View.VISIBLE else View.GONE
-            playerView.resizeMode = if (keepAspectRatio) {
-                AspectRatioFrameLayout.RESIZE_MODE_FIT
-            } else {
+            tvName.visibility = if (!isInPip && showInfoBar) View.VISIBLE else View.GONE
+            playerView.resizeMode = if (isInPip || !keepAspectRatio) {
                 AspectRatioFrameLayout.RESIZE_MODE_FILL
+            } else {
+                AspectRatioFrameLayout.RESIZE_MODE_FIT
             }
 
             val player = ExoPlayer.Builder(this)
                 .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
                 .build()
-            player.volume = 0f // Multi-view defaults muted to avoid audio echo
+            player.volume = if (isInPip && !isPipMuted) 1f else 0f
             playerView.player = player
 
             val slot = CameraSlot(
@@ -523,6 +557,8 @@ class MultiViewActivity : AppCompatActivity() {
                 rootView = cellView,
                 tvName = tvName,
                 playerView = playerView,
+                llPlaceholder = llPlaceholder,
+                ivNoVideo = ivNoVideo,
                 tvStatus = tvStatus,
                 tvBadge = tvBadge,
                 player = player
@@ -532,12 +568,13 @@ class MultiViewActivity : AppCompatActivity() {
                 override fun onPlaybackStateChanged(state: Int) {
                     when (state) {
                         Player.STATE_READY -> {
-                            tvStatus.visibility = View.GONE
-                            tvBadge.visibility = View.VISIBLE
+                            llPlaceholder.visibility = View.GONE
+                            tvBadge.visibility = if (isInPip) View.GONE else View.VISIBLE
                         }
                         Player.STATE_BUFFERING -> {
+                            ivNoVideo.visibility = View.GONE
                             tvStatus.text = "缓冲中..."
-                            tvStatus.visibility = View.VISIBLE
+                            llPlaceholder.visibility = View.VISIBLE
                         }
                         Player.STATE_ENDED -> {
                             if (!isLiveMode) {
@@ -549,8 +586,9 @@ class MultiViewActivity : AppCompatActivity() {
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    ivNoVideo.visibility = View.GONE
                     tvStatus.text = "播放失败，点击重试"
-                    tvStatus.visibility = View.VISIBLE
+                    llPlaceholder.visibility = View.VISIBLE
                 }
             })
 
@@ -563,7 +601,7 @@ class MultiViewActivity : AppCompatActivity() {
                 if (now - lastTapMs < 320) {
                     singleFullscreenDeviceId = if (singleFullscreenDeviceId == device.id) null else device.id
                     rebuildGridAndPlay()
-                } else if (tvStatus.visibility == View.VISIBLE && tvStatus.text.contains("失败")) {
+                } else if (llPlaceholder.visibility == View.VISIBLE && tvStatus.text.contains("失败")) {
                     if (isLiveMode) startLiveForSlot(slot) else seekSlotToEpoch(slot, currentEpochSec)
                 }
                 lastTapMs = now
@@ -597,10 +635,11 @@ class MultiViewActivity : AppCompatActivity() {
     private fun startLiveForSlot(slot: CameraSlot) {
         slot.currentRecording = null
         slot.playerView.visibility = View.VISIBLE
+        slot.ivNoVideo.visibility = View.GONE
         slot.tvBadge.text = "LIVE"
         slot.tvBadge.setTextColor(Color.parseColor("#60A5FA"))
         slot.tvStatus.text = "正在连接 ${slot.device.name}..."
-        slot.tvStatus.visibility = View.VISIBLE
+        slot.llPlaceholder.visibility = View.VISIBLE
 
         lifecycleScope.launch {
             try {
@@ -626,16 +665,26 @@ class MultiViewActivity : AppCompatActivity() {
                 slot.player.playWhenReady = !isPaused
             } catch (e: Exception) {
                 if (slots.contains(slot)) {
+                    slot.ivNoVideo.visibility = View.GONE
                     slot.tvStatus.text = "取流失败\n${e.message ?: ""}"
-                    slot.tvStatus.visibility = View.VISIBLE
+                    slot.llPlaceholder.visibility = View.VISIBLE
                 }
             }
         }
     }
 
+    private fun updateLiveButtonStates() {
+        val canGoForward = !isLiveMode
+        btnNextEvent.isEnabled = canGoForward
+        btnNextEvent.alpha = if (canGoForward) 1.0f else 0.35f
+        btnForward10.isEnabled = canGoForward
+        btnForward10.alpha = if (canGoForward) 1.0f else 0.35f
+    }
+
     private fun switchToLive() {
         isLiveMode = true
         isPaused = false
+        updateLiveButtonStates()
         btnPlayPause.setImageResource(R.drawable.ic_ds_pause)
         btnLive.setBackgroundResource(R.drawable.bg_ds_btn_live)
         currentEpochSec = System.currentTimeMillis() / 1000L
@@ -647,6 +696,7 @@ class MultiViewActivity : AppCompatActivity() {
     private fun seekAllToEpoch(epochSec: Long) {
         isLiveMode = false
         isPaused = false
+        updateLiveButtonStates()
         btnPlayPause.setImageResource(R.drawable.ic_ds_pause)
         btnLive.setBackgroundResource(R.drawable.bg_ds_btn_live_off)
 
@@ -676,12 +726,14 @@ class MultiViewActivity : AppCompatActivity() {
             slot.playerView.visibility = View.INVISIBLE
             slot.tvBadge.text = "回放"
             slot.tvBadge.setTextColor(Color.parseColor("#F59E0B"))
+            slot.ivNoVideo.visibility = View.VISIBLE
             slot.tvStatus.text = "该时段无录像"
-            slot.tvStatus.visibility = View.VISIBLE
+            slot.llPlaceholder.visibility = View.VISIBLE
             return
         }
 
         slot.playerView.visibility = View.VISIBLE
+        slot.ivNoVideo.visibility = View.GONE
         val offsetMs = ((epochSec - rec.startEpochSec).coerceAtLeast(0L)) * 1000L
         slot.tvBadge.text = "回放"
         slot.tvBadge.setTextColor(Color.parseColor("#F59E0B"))
@@ -690,13 +742,13 @@ class MultiViewActivity : AppCompatActivity() {
             slot.player.seekTo(offsetMs)
             slot.player.playbackParameters = PlaybackParameters(playbackSpeed)
             slot.player.playWhenReady = !isPaused
-            slot.tvStatus.visibility = View.GONE
+            slot.llPlaceholder.visibility = View.GONE
             return
         }
 
         slot.currentRecording = rec
         slot.tvStatus.text = "正在加载录像..."
-        slot.tvStatus.visibility = View.VISIBLE
+        slot.llPlaceholder.visibility = View.VISIBLE
 
         lifecycleScope.launch {
             try {
@@ -719,8 +771,9 @@ class MultiViewActivity : AppCompatActivity() {
                 slot.player.playWhenReady = !isPaused
             } catch (e: Exception) {
                 if (slots.contains(slot)) {
+                    slot.ivNoVideo.visibility = View.GONE
                     slot.tvStatus.text = "录像加载失败\n${e.message ?: ""}"
-                    slot.tvStatus.visibility = View.VISIBLE
+                    slot.llPlaceholder.visibility = View.VISIBLE
                 }
             }
         }
@@ -759,7 +812,7 @@ class MultiViewActivity : AppCompatActivity() {
 
     private fun updateRulerFilter() {
         val visibleIds = slots.map { it.device.id }.toSet()
-        // 单路全屏时只显示当前一路；多路观看时显示页面全部可见摄像机的录像合集（与群晖 DS cam 一致）
+        // 单路全屏时只显示当前一路；多路观看时显示页面全部可见摄像机的录像合集
         val recs = if (singleFullscreenDeviceId != null) {
             allRecordings.filter { it.deviceId == singleFullscreenDeviceId }
         } else {
@@ -775,46 +828,119 @@ class MultiViewActivity : AppCompatActivity() {
 
     private fun jumpEvent(previous: Boolean) {
         val visibleIds = slots.map { it.device.id }.toSet()
-        val candidates = allEvents.filter { it.deviceId in visibleIds }.ifEmpty { allEvents }
-        if (candidates.isEmpty()) {
-            Toast.makeText(this, "$selectedDate 暂无告警事件", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val target = if (previous) {
-            candidates.lastOrNull { it.epochSec < currentEpochSec - 2 }
+        val visRecs = if (singleFullscreenDeviceId != null) {
+            allRecordings.filter { it.deviceId == singleFullscreenDeviceId }
         } else {
-            candidates.firstOrNull { it.epochSec > currentEpochSec + 2 }
+            allRecordings.filter { it.deviceId in visibleIds }.ifEmpty { allRecordings }
         }
-        if (target == null) {
-            Toast.makeText(
-                this,
-                if (previous) "没有更早的事件了" else "没有更晚的事件了",
-                Toast.LENGTH_SHORT
-            ).show()
+        // 直接按每段录像的精确起始时间跳转，避免预录偏移或同段内多次事件导致落在半截
+        val startTimes = visRecs.map { it.startEpochSec }.distinct().sorted()
+        if (startTimes.isEmpty()) {
             return
         }
-        currentEpochSec = target.epochSec
-        timelineRuler.animateToEpochSec(target.epochSec) { updateTimeBubble(it) }
-        Toast.makeText(
-            this,
-            "${target.deviceName} · ${target.typeName} (${target.createdAt.takeLast(8)})",
-            Toast.LENGTH_SHORT
-        ).show()
-        seekAllToEpoch(target.epochSec)
+        val targetSec = if (previous) {
+            startTimes.lastOrNull { it < currentEpochSec - 3 }
+        } else {
+            startTimes.firstOrNull { it > currentEpochSec + 3 }
+        } ?: return
+
+        currentEpochSec = targetSec
+        timelineRuler.animateToEpochSec(targetSec) { updateTimeBubble(it) }
+        seekAllToEpoch(targetSec)
     }
 
     private fun enterPipMode() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (visibleDevices.isEmpty()) {
+                Toast.makeText(this, "暂无可浮窗播放的摄像机", Toast.LENGTH_SHORT).show()
+                return
+            }
+            // 默认显示第 1 路监控画面
+            pipCameraIndex = 0
+            prePipFullscreenDeviceId = singleFullscreenDeviceId
+            isInPip = true
+            topBar.visibility = View.GONE
+            timelinePanel.visibility = View.GONE
+            singleFullscreenDeviceId = visibleDevices[pipCameraIndex].id
+            rebuildGridAndPlay()
+
             try {
-                val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(16, 9))
-                    .build()
-                enterPictureInPictureMode(params)
+                enterPictureInPictureMode(buildPipParams())
             } catch (e: Exception) {
+                isInPip = false
+                topBar.visibility = View.VISIBLE
+                timelinePanel.visibility = View.VISIBLE
+                singleFullscreenDeviceId = prePipFullscreenDeviceId
+                rebuildGridAndPlay()
                 Toast.makeText(this, "无法开启浮动小窗: ${e.message}", Toast.LENGTH_SHORT).show()
             }
         } else {
             Toast.makeText(this, "当前系统版本不支持浮动小窗", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildPipParams(): PictureInPictureParams {
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+
+        val prevIntent = PendingIntent.getBroadcast(
+            this, 101, Intent(ACTION_PIP_PREV).setPackage(packageName), flags
+        )
+        val muteIntent = PendingIntent.getBroadcast(
+            this, 102, Intent(ACTION_PIP_MUTE).setPackage(packageName), flags
+        )
+        val nextIntent = PendingIntent.getBroadcast(
+            this, 103, Intent(ACTION_PIP_NEXT).setPackage(packageName), flags
+        )
+
+        val prevAction = RemoteAction(
+            Icon.createWithResource(this, R.drawable.ic_pip_prev),
+            "上一个",
+            "上一个监控画面",
+            prevIntent
+        ).apply {
+            isEnabled = pipCameraIndex > 0
+        }
+
+        val muteAction = RemoteAction(
+            Icon.createWithResource(this, if (isPipMuted) R.drawable.ic_pip_mute else R.drawable.ic_pip_unmute),
+            if (isPipMuted) "取消静音" else "静音",
+            "切换声音",
+            muteIntent
+        )
+
+        val nextAction = RemoteAction(
+            Icon.createWithResource(this, R.drawable.ic_pip_next),
+            "下一个",
+            "下一个监控画面",
+            nextIntent
+        ).apply {
+            isEnabled = pipCameraIndex < visibleDevices.size - 1
+        }
+
+        return PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+            .setActions(listOf(prevAction, muteAction, nextAction))
+            .build()
+    }
+
+    private fun switchPipCamera(delta: Int) {
+        if (!isInPip || visibleDevices.isEmpty()) return
+        val nextIdx = (pipCameraIndex + delta).coerceIn(0, visibleDevices.size - 1)
+        if (nextIdx == pipCameraIndex) return
+        pipCameraIndex = nextIdx
+        singleFullscreenDeviceId = visibleDevices[pipCameraIndex].id
+        rebuildGridAndPlay()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            setPictureInPictureParams(buildPipParams())
+        }
+    }
+
+    private fun togglePipMute() {
+        isPipMuted = !isPipMuted
+        slots.forEach { it.player.volume = if (isPipMuted) 0f else 1f }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPip) {
+            setPictureInPictureParams(buildPipParams())
         }
     }
 
@@ -823,11 +949,13 @@ class MultiViewActivity : AppCompatActivity() {
         newConfig: Configuration
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        topBar.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
-        timelinePanel.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
-        slots.forEach { slot ->
-            slot.tvName.visibility =
-                if (!isInPictureInPictureMode && showInfoBar) View.VISIBLE else View.GONE
+        isInPip = isInPictureInPictureMode
+        if (!isInPictureInPictureMode) {
+            // 退出浮窗还原：恢复多路画面与顶栏/时间轴
+            topBar.visibility = View.VISIBLE
+            timelinePanel.visibility = View.VISIBLE
+            singleFullscreenDeviceId = prePipFullscreenDeviceId
+            rebuildGridAndPlay()
         }
     }
 
@@ -1152,8 +1280,11 @@ class MultiViewActivity : AppCompatActivity() {
     }
 
     private fun updateTimeBubble(epochSec: Long) {
-        tvCurrentTime.text = synchronized(timeOnlyFormat) {
-            timeOnlyFormat.format(Date(epochSec * 1000L))
+        val date = Date(epochSec * 1000L)
+        tvCurrentTime.text = if (isLiveMode) {
+            synchronized(timeOnlyFormat) { timeOnlyFormat.format(date) }
+        } else {
+            synchronized(dateTimeBubbleFormat) { dateTimeBubbleFormat.format(date) }
         }
     }
 
@@ -1214,8 +1345,15 @@ class MultiViewActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        try { unregisterReceiver(pipReceiver) } catch (_: Exception) {}
         tickerJob?.cancel()
         releaseAllSlots()
         super.onDestroy()
+    }
+
+    companion object {
+        private const val ACTION_PIP_PREV = "com.fncam.app.ACTION_PIP_PREV"
+        private const val ACTION_PIP_NEXT = "com.fncam.app.ACTION_PIP_NEXT"
+        private const val ACTION_PIP_MUTE = "com.fncam.app.ACTION_PIP_MUTE"
     }
 }

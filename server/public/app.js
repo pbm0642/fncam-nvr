@@ -37,7 +37,7 @@ function parseEpochSec(str) {
 function formatTimeSec(sec) {
   const d = new Date(sec * 1000);
   const p = (n) => String(n).padStart(2, '0');
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return `${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
 function formatHmSec(sec) {
@@ -219,7 +219,7 @@ function renderDeviceTable() {
 }
 
 // ============================================================
-// 仿群晖 4 标签页摄像机编辑器（串流 / 7x24计划 / 抗干扰 / 16x9区域）
+// 4 标签页摄像机编辑器（串流 / 7x24计划 / 抗干扰 / 16x9区域）
 // ============================================================
 let editSchedule = Array(7).fill('m'.repeat(24));
 let editBrush = 'm';
@@ -367,7 +367,7 @@ window.deleteDevice = async function (id) {
 };
 
 // ============================================================
-// 仿群晖 DS cam Web 端多画面同步时间轴回放（不自动播放 + 平滑滑动）
+// Web 端多画面同步时间轴回放（不自动播放 + 平滑滑动）
 // ============================================================
 const WT_MAJOR_STEPS = [1, 3, 5, 10, 30, 60, 120, 240, 480];
 let wtZoomIdx = 4; // 默认 30 分钟
@@ -488,6 +488,8 @@ function rebuildPlaybackGrid() {
   $('pbPageLabel').textContent = `${pbPage + 1} / ${totalPages}`;
 
   const visibleDevs = targetDevs.slice(pbPage * pbLayoutSize, (pbPage + 1) * pbLayoutSize);
+const FILM_ICON_SVG = '<svg viewBox="0 0 24 24"><path d="M18,4v1h-2V4H8v1H6V4H4v16h2v-1h2v1h8v-1h2v1h2V4h-2zM8,17H6v-2h2v2zM8,13H6v-2h2v2zM8,9H6V7h2v2zM14,17h-4v-4h4v4zM14,11h-4V7h4v4zM18,17h-2v-2h2v2zM18,13h-2v-2h2v2zM18,9h-2V7h2v2z"/></svg>';
+
   visibleDevs.forEach((dev) => {
     const cell = document.createElement('div');
     cell.className = 'pb-cell';
@@ -498,15 +500,16 @@ function rebuildPlaybackGrid() {
       </div>
       <div class="pb-cell-stage">
         <video class="hidden-video" playsinline></video>
-        <div class="pb-empty-overlay">拖动时间轴或点击录像开始回放</div>
+        <div class="pb-empty-overlay">${FILM_ICON_SVG}<span class="pb-empty-text">拖动时间轴或点击录像开始回放</span></div>
       </div>
     `;
     grid.appendChild(cell);
 
     const video = cell.querySelector('video');
     const overlay = cell.querySelector('.pb-empty-overlay');
+    const overlayText = cell.querySelector('.pb-empty-text');
     const statusEl = cell.querySelector('.pb-cell-status');
-    const slot = { device: dev, video, overlay, statusEl, currentRec: null };
+    const slot = { device: dev, video, overlay, overlayText, statusEl, currentRec: null };
 
     video.addEventListener('timeupdate', () => {
       if (!wtDragging && pbIsPlaying && slot.currentRec && !video.paused) {
@@ -543,7 +546,7 @@ function setSlotNoRecording(slot, text) {
     slot.video.load();
   } catch {}
   slot.video.classList.add('hidden-video');
-  slot.overlay.textContent = text;
+  if (slot.overlayText) slot.overlayText.textContent = text;
   slot.overlay.classList.remove('hidden');
   slot.statusEl.textContent = '无录像';
 }
@@ -626,7 +629,7 @@ function drawWebTimeline() {
   if (rect.width <= 0) return;
   const dpr = window.devicePixelRatio || 1;
   const w = Math.round(rect.width);
-  const h = 72;
+  const h = 74;
   if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
     canvas.width = w * dpr;
     canvas.height = h * dpr;
@@ -635,47 +638,64 @@ function drawWebTimeline() {
   ctx.save();
   ctx.scale(dpr, dpr);
 
-  ctx.fillStyle = '#14171c';
+  ctx.fillStyle = '#111316';
   ctx.fillRect(0, 0, w, h);
 
   const trackTop = 32;
-  const trackBottom = 68;
-  ctx.fillStyle = '#2a2e35';
-  ctx.fillRect(0, trackTop, w, trackBottom - trackTop);
-
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(0, trackTop, w, trackBottom - trackTop);
-  ctx.clip();
-  ctx.strokeStyle = '#383d46';
-  ctx.lineWidth = 1.2;
-  for (let hx = -h; hx < w + h; hx += 10) {
-    ctx.beginPath();
-    ctx.moveTo(hx, trackBottom);
-    ctx.lineTo(hx + (trackBottom - trackTop), trackTop);
-    ctx.stroke();
-  }
-  ctx.restore();
+  const trackBottom = 70;
+  const trackH = trackBottom - trackTop;
+  ctx.fillStyle = '#2b2f36';
+  ctx.fillRect(0, trackTop, w, trackH);
 
   const spp = wtSecondsPerPixel(w);
   const cx = w / 2;
+  const nowSec = Math.floor(Date.now() / 1000);
   const leftSec = pbCurrentSec - cx * spp;
   const rightSec = pbCurrentSec + cx * spp;
 
-  for (const rec of visiblePbRecordings()) {
-    if (rec._endSec < leftSec || rec._startSec > rightSec) continue;
-    const sx = Math.max(0, cx + (rec._startSec - pbCurrentSec) / spp);
-    const ex = Math.min(w, Math.max(sx + 4, cx + (rec._endSec - pbCurrentSec) / spp));
-    ctx.fillStyle = rec.type === 'motion' ? '#38bdf8' : '#2563eb';
-    ctx.fillRect(sx, trackTop, ex - sx, trackBottom - trackTop);
+  // Fine 45-degree diagonal hatch + future dark area + crisp sky-blue recording blocks
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, trackTop, w, trackH);
+  ctx.clip();
+
+  ctx.strokeStyle = '#393e47';
+  ctx.lineWidth = 1.2;
+  for (let hx = -trackH; hx < w + trackH; hx += 7) {
+    ctx.beginPath();
+    ctx.moveTo(hx, trackBottom);
+    ctx.lineTo(hx + trackH, trackTop);
+    ctx.stroke();
   }
 
-  ctx.fillStyle = '#f59e0b';
-  for (const ev of visiblePbEvents()) {
-    if (ev._sec < leftSec || ev._sec > rightSec) continue;
-    const ex = cx + (ev._sec - pbCurrentSec) / spp;
-    ctx.fillRect(ex - 2, trackTop, 4, 7);
+  const nowX = cx + (nowSec - pbCurrentSec) / spp;
+  if (nowX < w) {
+    ctx.fillStyle = '#21242a';
+    ctx.fillRect(Math.max(0, nowX), trackTop, w - Math.max(0, nowX), trackH);
   }
+
+  for (const rec of visiblePbRecordings()) {
+    if (rec._endSec < leftSec - 60 || rec._startSec > rightSec + 60) continue;
+    const rawSx = cx + (rec._startSec - pbCurrentSec) / spp;
+    const rawEx = cx + (rec._endSec - pbCurrentSec) / spp;
+    const barW = Math.max(6, rawEx - rawSx);
+    const sx = Math.max(0, rawSx);
+    const ex = Math.min(w, rawSx + barW);
+    if (ex <= 0 || sx >= w) continue;
+    ctx.fillStyle = rec.type === 'motion' ? '#38b6ff' : '#2563eb';
+    ctx.fillRect(sx, trackTop, ex - sx, trackH);
+  }
+  ctx.restore();
+
+  // Track top/bottom borders
+  ctx.strokeStyle = '#1c1f25';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, trackTop);
+  ctx.lineTo(w, trackTop);
+  ctx.moveTo(0, trackBottom);
+  ctx.lineTo(w, trackBottom);
+  ctx.stroke();
 
   const majorMin = WT_MAJOR_STEPS[wtZoomIdx];
   const majorStep = majorMin * 60;
@@ -683,9 +703,9 @@ function drawWebTimeline() {
   const minorStep = Math.max(15, Math.floor(majorStep / subDiv));
   const firstT = Math.floor(leftSec / minorStep) * minorStep;
 
-  ctx.strokeStyle = '#76808c';
-  ctx.fillStyle = '#9da6b2';
-  ctx.font = '11px -apple-system, sans-serif';
+  ctx.strokeStyle = '#6e7681';
+  ctx.fillStyle = '#8c95a0';
+  ctx.font = '11.5px -apple-system, sans-serif';
   ctx.textAlign = 'center';
 
   for (let t = firstT; t <= rightSec + minorStep; t += minorStep) {
@@ -693,18 +713,26 @@ function drawWebTimeline() {
     if (x < -30 || x > w + 30) continue;
     const isMajor = (t % majorStep === 0);
     ctx.beginPath();
-    ctx.moveTo(x, trackTop - (isMajor ? 9 : 4));
+    ctx.moveTo(x, trackTop - (isMajor ? 6 : 3));
     ctx.lineTo(x, trackTop);
     ctx.stroke();
     if (isMajor) {
-      ctx.fillText(formatHmSec(t), x, trackTop - 13);
+      ctx.fillText(formatHmSec(t), x, trackTop - 10);
     }
   }
 
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 2.5;
+  // Flush white center needle with subtle shadow
+  ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+  ctx.lineWidth = 4.5;
   ctx.beginPath();
-  ctx.moveTo(cx, trackTop - 4);
+  ctx.moveTo(cx, trackTop);
+  ctx.lineTo(cx, trackBottom);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  ctx.moveTo(cx, trackTop);
   ctx.lineTo(cx, trackBottom);
   ctx.stroke();
 
@@ -818,14 +846,14 @@ $('wtLatest').onclick = () => {
   if (vis.length) wtAnimateToEpoch(vis[vis.length - 1]._startSec, true);
 };
 $('wtPrevEvent').onclick = () => {
-  const prev = [...visiblePbEvents()].reverse().find((ev) => ev._sec < pbCurrentSec - 2);
-  if (prev) wtAnimateToEpoch(prev._sec, true);
-  else alert('没有更早的事件了');
+  const starts = [...new Set(visiblePbRecordings().map((r) => r._startSec))].sort((a, b) => a - b);
+  const prev = [...starts].reverse().find((s) => s < pbCurrentSec - 3);
+  if (prev !== undefined) wtAnimateToEpoch(prev, true);
 };
 $('wtNextEvent').onclick = () => {
-  const next = visiblePbEvents().find((ev) => ev._sec > pbCurrentSec + 2);
-  if (next) wtAnimateToEpoch(next._sec, true);
-  else alert('没有更晚的事件了');
+  const starts = [...new Set(visiblePbRecordings().map((r) => r._startSec))].sort((a, b) => a - b);
+  const next = starts.find((s) => s > pbCurrentSec + 3);
+  if (next !== undefined) wtAnimateToEpoch(next, true);
 };
 $('wtRewind10').onclick = () => wtAnimateToEpoch(pbCurrentSec - 10, true);
 $('wtForward10').onclick = () => wtAnimateToEpoch(pbCurrentSec + 10, true);

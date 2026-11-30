@@ -5,7 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object SessionPrefs {
-    private const val PREF_NAME = "dscam_prefs"
+    private const val PREF_NAME = "fncam_prefs"
     private const val KEY_ADDRESS = "current_address"
     private const val KEY_USERNAME = "current_username"
     private const val KEY_PASSWORD = "current_password"

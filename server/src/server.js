@@ -415,7 +415,7 @@ async function handleRequest(req, res) {
         }
       }
 
-      // Start live stream (DS cam & Web compatible)
+      // Start live stream (Web & Android compatible)
       const streamStartMatch = pathname.match(/^\/api\/v1\/devices\/(\d+)\/streams$/);
       if (streamStartMatch && method === 'POST') {
         const id = parseInt(streamStartMatch[1], 10);
