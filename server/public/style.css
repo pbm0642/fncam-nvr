@@ -47,43 +47,85 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 .badge.rec { background: #7f1d1d; color: #fca5a5; }
 .cam-video { width: 100%; aspect-ratio: 16 / 9; background: #000; display: block; }
 
-/* 多画面同步时间轴回放 */
-.playback-layout { display: grid; grid-template-columns: 3fr 1fr; gap: 14px; align-items: start; }
-.player-column { display: flex; flex-direction: column; gap: 0; border-radius: 10px; overflow: hidden; border: 1px solid #262e3a; background: #000; }
-.pb-grid { display: grid; gap: 2px; background: #11151b; }
-.pb-cell { background: #000; display: flex; flex-direction: column; position: relative; }
-.pb-cell-head { background: #1d2229; color: #e5e7eb; font-size: 12px; padding: 5px 10px; display: flex; justify-content: space-between; align-items: center; }
-.pb-cell-stage { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; overflow: hidden; }
-.pb-cell-stage video { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
-.pb-cell-stage video.hidden-video { visibility: hidden; }
-.pb-empty-overlay { position: absolute; inset: 0; background: #000; color: #7c8794; font-size: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; pointer-events: none; }
-.pb-empty-overlay svg { width: 42px; height: 42px; fill: #4a515b; }
-.playback-meta { padding: 8px 14px; font-size: 12px; color: #94a3b8; background: #111316; border-top: 1px solid #1f242c; }
-.wt-select { background: #5a616c; color: #fff; border: none; border-radius: 4px; padding: 5px 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
+/* 专业 NVR 风格多画面同步时间轴回放（固定总窗口 + 右上摄像头 + 右下绿标日历 + 底部时间轴控制） */
+.pb-fullscreen-tab { height: calc(100vh - 40px); display: flex; flex-direction: column; }
+.nvr-pb-shell { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #0b0e14; border: 1px solid #262e3a; border-radius: 10px; overflow: hidden; }
+.nvr-pb-main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 276px; overflow: hidden; }
 
-.web-timeline-panel { background: #111316; display: flex; flex-direction: column; }
-.wt-controls { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px 4px; gap: 10px; }
-.wt-left, .wt-right { display: flex; align-items: center; gap: 8px; }
-.wt-btn { background: #5a616c; color: #fff; border: none; border-radius: 4px; padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }
-.wt-btn:hover { background: #6b7380; }
-.wt-btn.blue { background: #0c84e4; }
+.nvr-pb-stage { width: 100%; height: 100%; min-height: 0; background: #000; overflow: hidden; position: relative; }
+.pb-grid { width: 100%; height: 100%; display: grid; gap: 2px; background: #141922; }
+.pb-cell { position: relative; min-width: 0; min-height: 0; width: 100%; height: 100%; background: #000; overflow: hidden; cursor: pointer; }
+.pb-cell.active-single { outline: 2px solid #38bdf8; }
+.pb-cell-overlay-head { position: absolute; top: 0; left: 0; right: 0; z-index: 3; padding: 5px 10px; background: linear-gradient(180deg, rgba(0,0,0,0.72), rgba(0,0,0,0)); display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #f1f5f9; pointer-events: none; }
+.pb-cell-status { font-size: 11px; color: #cbd5e1; background: rgba(15,23,42,0.7); padding: 1px 6px; border-radius: 4px; }
+.pb-cell video { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+.pb-cell video.hidden-video { visibility: hidden; }
+.pb-empty-overlay { position: absolute; inset: 0; background: #05070a; color: #64748b; font-size: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; pointer-events: none; }
+.pb-empty-overlay svg { width: 38px; height: 38px; fill: #334155; }
+
+/* 右侧面板 */
+.nvr-pb-side { display: flex; flex-direction: column; min-height: 0; background: #141922; border-left: 1px solid #262e3a; }
+.nvr-cam-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.nvr-side-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; background: #1b222d; border-bottom: 1px solid #262e3a; font-size: 13px; font-weight: 600; color: #e2e8f0; }
+.nvr-side-actions { display: flex; gap: 6px; }
+.nvr-mini-btn { background: #263142; color: #e2e8f0; border: 1px solid #334155; border-radius: 5px; padding: 3px 8px; font-size: 11px; cursor: pointer; }
+.nvr-mini-btn:hover { background: #334155; color: #fff; }
+.nvr-mini-btn.blue { background: #1e88e5; border-color: #1e88e5; color: #fff; }
+.nvr-mini-btn.blue:hover { background: #1976d2; }
+
+.nvr-cam-list { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+.nvr-cam-item { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 6px; cursor: pointer; font-size: 13px; color: #cbd5e1; user-select: none; transition: background 0.12s; }
+.nvr-cam-item:hover { background: #1f2937; }
+.nvr-cam-item.checked { background: #1a2838; color: #fff; }
+.nvr-cam-item input[type="checkbox"] { width: 15px; height: 15px; accent-color: #22c55e; cursor: pointer; flex-shrink: 0; }
+.nvr-cam-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nvr-cam-dot { width: 7px; height: 7px; border-radius: 50%; background: #475569; flex-shrink: 0; }
+.nvr-cam-dot.online { background: #22c55e; }
+
+/* 右下月历 */
+.nvr-cal-panel { flex-shrink: 0; border-top: 1px solid #262e3a; padding: 10px 10px 8px; background: #10151d; }
+.nvr-cal-nav { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; gap: 6px; }
+.nvr-cal-group { display: flex; align-items: center; gap: 4px; background: #1b222d; border: 1px solid #2b3545; border-radius: 6px; padding: 2px 4px; }
+.nvr-cal-btn { background: transparent; border: none; color: #cbd5e1; width: 22px; height: 22px; border-radius: 4px; cursor: pointer; font-size: 11px; display: flex; align-items: center; justify-content: center; }
+.nvr-cal-btn:hover { background: #2d3848; color: #fff; }
+.nvr-cal-label { font-size: 12px; font-weight: 600; color: #f1f5f9; min-width: 38px; text-align: center; }
+.nvr-cal-weekdays { display: grid; grid-template-columns: repeat(7, 1fr); text-align: center; font-size: 11px; color: #94a3b8; margin-bottom: 4px; }
+.nvr-cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; }
+.cal-day { height: 27px; border: 1px solid transparent; border-radius: 5px; background: #171e29; color: #94a3b8; font-size: 12px; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: all 0.12s; }
+.cal-day:hover { background: #253042; color: #fff; }
+.cal-day.empty { background: transparent; cursor: default; pointer-events: none; }
+.cal-day.has-rec { background: #16a34a; color: #ffffff; font-weight: 700; }
+.cal-day.has-rec:hover { background: #15803d; }
+.cal-day.selected { border-color: #ffffff; box-shadow: 0 0 0 1px #38bdf8 inset; color: #ffffff; font-weight: 700; }
+.cal-day.today:not(.has-rec) { color: #38bdf8; border-color: #1d4ed8; }
+.nvr-cal-legend { display: flex; align-items: center; justify-content: flex-end; gap: 5px; margin-top: 7px; font-size: 11px; color: #94a3b8; }
+.cal-dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.cal-dot.green { background: #16a34a; }
+.cal-dot.sel { background: #171e29; border: 1.5px solid #fff; }
+
+/* 底部时间轴与控制栏 */
+.nvr-pb-bottom { flex-shrink: 0; background: #0d1118; border-top: 1px solid #262e3a; display: flex; flex-direction: column; }
+.nvr-pb-status { display: flex; align-items: center; justify-content: space-between; padding: 5px 14px; background: #121720; border-bottom: 1px solid #1e2530; gap: 10px; font-size: 12px; }
+.nvr-pb-meta { color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.nvr-time-readout { color: #facc15; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; font-weight: 700; letter-spacing: 0.6px; background: #1e242f; padding: 2px 12px; border-radius: 4px; border: 1px solid #334155; }
+.nvr-pb-status-right { display: flex; align-items: center; gap: 10px; flex: 1; justify-content: flex-end; }
 .wt-zoom-badge { font-size: 12px; color: #8c95a0; }
-.wt-bubble-wrap { display: flex; flex-direction: column; align-items: center; }
-.wt-bubble { background: #e8edf2; color: #1a84e0; font-weight: 700; font-size: 14px; padding: 4px 16px; border-radius: 4px; letter-spacing: 0.4px; box-shadow: 0 2px 6px rgba(0,0,0,0.35); }
-.wt-triangle { width: 0; height: 0; border-left: 6px solid transparent; border-right: 6px solid transparent; border-top: 6px solid #e8edf2; }
-.wt-canvas { width: 100%; height: 74px; display: block; cursor: grab; user-select: none; }
-.wt-canvas:active { cursor: grabbing; }
-.wt-actions { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 4px; padding: 6px 10px; background: #000000; border-top: 1px solid #1c2026; }
-.wt-act-card { background: transparent; border: none; color: #d1d5db; padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 11px; display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 74px; transition: background 0.15s; }
-.wt-act-card svg { width: 22px; height: 22px; fill: #e5e7eb; }
-.wt-act-card:hover { background: #1a1f27; color: #fff; }
-.wt-act-card:hover svg { fill: #fff; }
-.wt-sep { width: 1px; height: 28px; background: #262b33; margin: 0 6px; }
 
-.list-box { background: #161b22; border-radius: 10px; border: 1px solid #262e3a; max-height: 76vh; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
-.rec-item { padding: 9px 11px; background: #1e2530; border-radius: 8px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 8px; border: 1px solid transparent; }
-.rec-item:hover { background: #263142; }
-.rec-item.active { border-color: #38bdf8; background: #1a2b3d; }
+.wt-canvas { width: 100%; height: 62px; display: block; cursor: grab; user-select: none; }
+.wt-canvas:active { cursor: grabbing; }
+
+.nvr-ctrl-bar { display: flex; align-items: center; justify-content: space-between; padding: 6px 14px; background: #090c11; border-top: 1px solid #1c222d; gap: 10px; flex-wrap: wrap; }
+.nvr-ctrl-group { display: flex; align-items: center; gap: 6px; }
+.nvr-transport { flex-wrap: wrap; justify-content: center; }
+.nvr-ctrl-btn { background: #1b222e; color: #e2e8f0; border: 1px solid #2d3748; border-radius: 6px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; transition: background 0.12s; }
+.nvr-ctrl-btn:hover { background: #2a3547; color: #fff; }
+.nvr-ctrl-btn.primary { background: #1e88e5; border-color: #1e88e5; color: #fff; }
+.nvr-ctrl-btn.primary:hover { background: #1976d2; }
+.nvr-speed-badge { background: #111827; color: #38bdf8; border: 1px solid #2b4c6f; border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 700; min-width: 52px; text-align: center; cursor: pointer; }
+.nvr-speed-badge:hover { background: #1e293b; color: #fff; }
+.nvr-icon-btn { background: #1b222e; color: #cbd5e1; border: 1px solid #2d3748; border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
+.nvr-icon-btn:hover { background: #2a3547; color: #fff; }
+.nvr-ctrl-sep { width: 1px; height: 20px; background: #262e3a; margin: 0 4px; }
 
 .event-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
 .event-card { background: #161b22; border: 1px solid #262e3a; border-radius: 10px; overflow: hidden; }

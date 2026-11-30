@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FnCam NVR · 飞牛监控控制台</title>
-  <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/style.css?v=20261130b" />
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
 </head>
 <body>
@@ -66,93 +66,92 @@
         <div id="liveGrid" class="live-grid grid-2"></div>
       </section>
 
-      <!-- 多画面同步时间轴录像回放 -->
-      <section id="tab-playback" class="tab-panel hidden">
-        <div class="panel-header">
-          <h2>时间轴录像回放</h2>
-          <div class="toolbar">
-            <input id="recDate" type="date" class="input inline" />
-            <select id="recDevice" class="input inline"></select>
-            <select id="pbLayoutSelect" class="input inline">
-              <option value="1">1 画面</option>
-              <option value="2" selected>2 画面</option>
-              <option value="4">4 画面</option>
-              <option value="6">6 画面</option>
-              <option value="9">9 画面</option>
-            </select>
-            <button id="btnPbPrevPage" class="btn small">上一页</button>
-            <span id="pbPageLabel" class="wt-zoom-badge">1 / 1</span>
-            <button id="btnPbNextPage" class="btn small">下一页</button>
-            <button id="btnLoadRecs" class="btn primary">刷新录像</button>
-            <a id="btnDownloadCurrent" class="btn hidden" download>下载当前录像</a>
-          </div>
-        </div>
+      <!-- 专业 NVR 风格多画面同步时间轴录像回放 -->
+      <section id="tab-playback" class="tab-panel pb-fullscreen-tab hidden">
+        <div class="nvr-pb-shell">
+          <div class="nvr-pb-main">
+            <!-- 左侧固定总尺寸回放窗口（按勾选摄像头数动态调整格数与尺寸） -->
+            <div class="nvr-pb-stage">
+              <div id="playbackGrid" class="pb-grid"></div>
+            </div>
 
-        <div class="playback-layout">
-          <div class="player-column">
-            <div id="playbackGrid" class="pb-grid grid-2"></div>
-            <div id="playbackMeta" class="playback-meta">拖动下方时间轴或点击右侧录像开始回放（进入默认不自动播放）</div>
-
-            <!-- 时间轴控制区 -->
-            <div class="web-timeline-panel">
-              <div class="wt-controls">
-                <div class="wt-left">
-                  <button id="wtPlayPause" class="wt-btn">▶ 播放</button>
-                  <select id="wtSpeedSelect" class="wt-select">
-                    <option value="0.25">0.25x</option>
-                    <option value="0.5">0.5x</option>
-                    <option value="1" selected>1.0x</option>
-                    <option value="1.5">1.5x</option>
-                    <option value="2">2.0x</option>
-                    <option value="3">3.0x</option>
-                    <option value="5">5.0x</option>
-                    <option value="8">MAX (8x)</option>
-                  </select>
+            <!-- 右侧边栏：右上摄像机勾选 + 右下月历 -->
+            <aside class="nvr-pb-side">
+              <div class="nvr-cam-panel">
+                <div class="nvr-side-head">
+                  <span>摄像机 (<span id="pbSelectedCount">0</span>)</span>
+                  <div class="nvr-side-actions">
+                    <button id="btnPbSelectAll" class="nvr-mini-btn" type="button">全选</button>
+                    <button id="btnPbClearAll" class="nvr-mini-btn" type="button">清空</button>
+                  </div>
                 </div>
-                <div class="wt-bubble-wrap">
-                  <div id="wtTimeBubble" class="wt-bubble">--:--:--</div>
-                  <div class="wt-triangle"></div>
-                </div>
-                <div class="wt-right">
-                  <span id="wtZoomBadge" class="wt-zoom-badge">刻度: 30分钟</span>
-                  <button id="wtLatest" class="wt-btn blue">最新录像</button>
-                </div>
+                <div id="pbCamList" class="nvr-cam-list"></div>
               </div>
 
-              <canvas id="webTimelineCanvas" class="wt-canvas" height="72"></canvas>
+              <div class="nvr-cal-panel">
+                <div class="nvr-cal-nav">
+                  <div class="nvr-cal-group">
+                    <button id="calPrevMonth" class="nvr-cal-btn" type="button" title="上个月">◀</button>
+                    <span id="calMonthLabel" class="nvr-cal-label">11月</span>
+                    <button id="calNextMonth" class="nvr-cal-btn" type="button" title="下个月">▶</button>
+                  </div>
+                  <div class="nvr-cal-group">
+                    <button id="calPrevYear" class="nvr-cal-btn" type="button" title="上一年">◀</button>
+                    <span id="calYearLabel" class="nvr-cal-label">2026</span>
+                    <button id="calNextYear" class="nvr-cal-btn" type="button" title="下一年">▶</button>
+                  </div>
+                </div>
+                <div class="nvr-cal-weekdays">
+                  <span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span>
+                </div>
+                <div id="pbCalGrid" class="nvr-cal-grid"></div>
+                <div class="nvr-cal-legend">
+                  <span class="cal-dot green"></span><span>有录像</span>
+                  <span class="cal-dot sel" style="margin-left:10px;"></span><span>当前选中</span>
+                </div>
+              </div>
+            </aside>
+          </div>
 
-              <div class="wt-actions">
-                <button id="wtPrevEvent" class="wt-act-card">
-                  <svg viewBox="0 0 24 24"><path d="M13,3a9,9 0 0,0 -8.48,6H2l3.5,3.5L9,9H6.62A7,7 0 1,1 13,19a6.94,6.94 0 0,1 -4.95,-2.05l-1.42,1.42A8.95,8.95 0 0,0 13,21a9,9 0 0,0 0,-18zM12,8v5h2V8h-2zM12,14.5v2h2v-2h-2z"/></svg>
-                  <span>上一个事件</span>
-                </button>
-                <button id="wtNextEvent" class="wt-act-card">
-                  <svg viewBox="0 0 24 24"><path d="M11,3a9,9 0 0,1 8.48,6H22l-3.5,3.5L15,9h2.38A7,7 0 1,0 11,19a6.94,6.94 0 0,0 4.95,-2.05l1.42,1.42A8.95,8.95 0 0,1 11,21a9,9 0 0,1 0,-18zM10,8v5h2V8h-2zM10,14.5v2h2v-2h-2z"/></svg>
-                  <span>下一个事件</span>
-                </button>
-                <span class="wt-sep"></span>
-                <button id="wtRewind10" class="wt-act-card">
-                  <svg viewBox="0 0 24 24"><path d="M12,5V1L7,6l5,5V7c3.31,0 6,2.69 6,6s-2.69,6 -6,6 -6,-2.69 -6,-6H4c0,4.42 3.58,8 8,8s8,-3.58 8,-8 -3.58,-8 -8,-8zM10.5,16h-1.2v-3.7l-1.1,0.4v-1l2.1,-0.8h0.2V16zM15.6,13.9c0,1.4 -0.7,2.2 -1.9,2.2s-1.9,-0.8 -1.9,-2.2v-0.8c0,-1.4 0.7,-2.2 1.9,-2.2s1.9,0.8 1.9,2.2v0.8zM14.4,13c0,-0.8 -0.2,-1.2 -0.7,-1.2s-0.7,0.4 -0.7,1.2v1c0,0.8 0.2,1.2 0.7,1.2s0.7,-0.4 0.7,-1.2v-1z"/></svg>
-                  <span>快退</span>
-                </button>
-                <button id="wtForward10" class="wt-act-card">
-                  <svg viewBox="0 0 24 24"><path d="M12,5V1l5,5 -5,5V7c-3.31,0 -6,2.69 -6,6s2.69,6 6,6 6,-2.69 6,-6h2c0,4.42 -3.58,8 -8,8s-8,-3.58 -8,-8 3.58,-8 8,-8zM10.5,16h-1.2v-3.7l-1.1,0.4v-1l2.1,-0.8h0.2V16zM15.6,13.9c0,1.4 -0.7,2.2 -1.9,2.2s-1.9,-0.8 -1.9,-2.2v-0.8c0,-1.4 0.7,-2.2 1.9,-2.2s1.9,0.8 1.9,2.2v0.8zM14.4,13c0,-0.8 -0.2,-1.2 -0.7,-1.2s-0.7,0.4 -0.7,1.2v1c0,0.8 0.2,1.2 0.7,1.2s0.7,-0.4 0.7,-1.2v-1z"/></svg>
-                  <span>快进</span>
-                </button>
-                <span class="wt-sep"></span>
-                <button id="wtZoomIn" class="wt-act-card">
-                  <svg viewBox="0 0 24 24"><path d="M7,9l-4,3 4,3v-2h10v2l4,-3 -4,-3v2H7V9zM5,6h4v2H5V6zM15,6h4v2h-4V6zM5,16h4v2H5v-2zM15,16h4v2h-4v-2z"/></svg>
-                  <span>放大时间刻度</span>
-                </button>
-                <button id="wtZoomOut" class="wt-act-card">
-                  <svg viewBox="0 0 24 24"><path d="M3,11h5V9l3.5,3L8,15v-2H3v-2zM21,13h-5v2l-3.5,-3L16,9v2h5v2z"/></svg>
-                  <span>缩小时间刻度</span>
-                </button>
+          <!-- 底部全宽：信息栏 + 时间轴 + 专业播放控制按钮 -->
+          <div class="nvr-pb-bottom">
+            <div class="nvr-pb-status">
+              <span id="playbackMeta" class="nvr-pb-meta">正在加载录像...</span>
+              <span id="wtTimeBubble" class="nvr-time-readout">--:--:--</span>
+              <div class="nvr-pb-status-right">
+                <span id="wtZoomBadge" class="wt-zoom-badge">刻度: 1小时</span>
+                <button id="wtLatest" class="nvr-mini-btn blue" type="button">最新录像</button>
+              </div>
+            </div>
+
+            <canvas id="webTimelineCanvas" class="wt-canvas" height="62"></canvas>
+
+            <div class="nvr-ctrl-bar">
+              <div class="nvr-ctrl-group">
+                <button id="wtMute" class="nvr-icon-btn" type="button" title="静音 / 取消静音">🔊</button>
+                <a id="btnDownloadCurrent" class="nvr-icon-btn hidden" download title="下载当前录像">⬇ 下载</a>
+              </div>
+
+              <div class="nvr-ctrl-group nvr-transport">
+                <button id="wtStop" class="nvr-ctrl-btn" type="button" title="停止">■ 停止</button>
+                <button id="wtPlayPause" class="nvr-ctrl-btn primary" type="button" title="播放 / 暂停">▶ 播放</button>
+                <button id="wtSlowDown" class="nvr-ctrl-btn" type="button" title="慢速播放">⏪ 慢放</button>
+                <button id="wtSpeedBadge" class="nvr-speed-badge" type="button" title="点击恢复 1.0x">1.0x</button>
+                <button id="wtSpeedUp" class="nvr-ctrl-btn" type="button" title="快速播放">⏩ 快放</button>
+                <span class="nvr-ctrl-sep"></span>
+                <button id="wtPrevEvent" class="nvr-ctrl-btn" type="button" title="上一个事件">⏮ 上一事件</button>
+                <button id="wtNextEvent" class="nvr-ctrl-btn" type="button" title="下一个事件">⏭ 下一事件</button>
+                <button id="wtRewind10" class="nvr-ctrl-btn" type="button" title="快退 10 秒">-10s</button>
+                <button id="wtForward10" class="nvr-ctrl-btn" type="button" title="快进 10 秒">+10s</button>
+              </div>
+
+              <div class="nvr-ctrl-group">
+                <button id="wtZoomOut" class="nvr-icon-btn" type="button" title="缩小时间刻度">－</button>
+                <button id="wtZoomIn" class="nvr-icon-btn" type="button" title="放大时间刻度">＋</button>
+                <button id="btnLoadRecs" class="nvr-icon-btn" type="button" title="刷新录像">↻ 刷新</button>
               </div>
             </div>
           </div>
-
-          <div id="recList" class="list-box"></div>
         </div>
       </section>
 
@@ -378,6 +377,6 @@
     </div>
   </div>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=20261130b"></script>
 </body>
 </html>

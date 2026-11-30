@@ -114,7 +114,10 @@ async function doLogin() {
 }
 
 async function initApp() {
-  $('recDate').value = todayStr();
+  pbSelectedDate = todayStr();
+  const now = new Date();
+  calViewYear = now.getFullYear();
+  calViewMonth = now.getMonth();
   $('evDate').value = todayStr();
   await refreshSystemInfo();
   await loadDevices();
@@ -130,11 +133,17 @@ async function refreshSystemInfo() {
 
 async function loadDevices() {
   devicesCache = await api('/api/v1/devices');
-  const sel = $('recDevice');
-  const prevVal = sel.value;
-  sel.innerHTML = '<option value="">全部摄像机</option>' +
-    devicesCache.map((d) => `<option value="${d.id}">${d.name}</option>`).join('');
-  if (prevVal) sel.value = prevVal;
+  if (!pbSelectionInitialized && devicesCache.length > 0) {
+    devicesCache.forEach((d) => pbSelectedIds.add(d.id));
+    pbSelectionInitialized = true;
+  } else {
+    // Keep only existing devices in selection
+    const validIds = new Set(devicesCache.map((d) => d.id));
+    [...pbSelectedIds].forEach((id) => {
+      if (!validIds.has(id)) pbSelectedIds.delete(id);
+    });
+  }
+  renderPbCameraList();
   renderDeviceTable();
 }
 
@@ -367,34 +376,54 @@ window.deleteDevice = async function (id) {
 };
 
 // ============================================================
-// Web 端多画面同步时间轴回放（不自动播放 + 平滑滑动）
+// 专业 NVR 风格多画面同步时间轴回放（动态自适应网格 + 绿标月历 + 快慢放/停止）
 // ============================================================
 const WT_MAJOR_STEPS = [1, 3, 5, 10, 30, 60, 120, 240, 480];
-let wtZoomIdx = 4; // 默认 30 分钟
-let wtAnimMajorMin = 30;
+const WT_SPEEDS = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0, 8.0];
+let wtZoomIdx = 5; // 默认 60 分钟刻度
+let wtAnimMajorMin = 60;
 let wtZoomAnimId = null;
 let wtSlideAnimId = null;
 
-let pbLayoutSize = 2;
-let pbPage = 0;
-let pbSlots = []; // { device, video, overlay, currentRec }
+let pbSelectedIds = new Set();
+let pbSelectionInitialized = false;
+let pbSingleDeviceId = null;
+let pbSelectedDate = todayStr();
+let calViewYear = new Date().getFullYear();
+let calViewMonth = new Date().getMonth(); // 0..11
+let pbRecDates = new Set();
+
+let pbSlots = []; // { device, video, overlay, overlayText, statusEl, currentRec }
 let pbRecordings = [];
 let pbEvents = [];
 let pbCurrentSec = Math.floor(Date.now() / 1000);
 let pbIsPlaying = false;
+let pbMuted = false;
 let wtDragging = false;
+let wtDragMoved = false;
+let wtDownX = 0;
 let wtLastX = 0;
+let wtSpeedIdx = 2; // 1.0x
 let wtSpeed = 1.0;
 
 function wtZoomLabel(m) {
   return m >= 60 ? `${m / 60} 小时` : `${m} 分钟`;
 }
 
+function updateSpeedUI() {
+  wtSpeed = WT_SPEEDS[wtSpeedIdx];
+  const badge = $('wtSpeedBadge');
+  if (badge) badge.textContent = `${wtSpeed.toFixed(wtSpeed < 1 ? 2 : 1)}x`;
+  pbSlots.forEach((s) => {
+    try { s.video.playbackRate = wtSpeed; } catch {}
+  });
+}
+
 function wtAnimateZoom(targetMin) {
   if (wtZoomAnimId) cancelAnimationFrame(wtZoomAnimId);
   const startVal = wtAnimMajorMin;
   const startTs = performance.now();
-  const duration = 260;
+  const duration = 240;
   $('wtZoomBadge').textContent = `刻度: ${wtZoomLabel(targetMin)}`;
 
   const step = (now) => {
@@ -411,7 +440,7 @@ function wtAnimateToEpoch(targetSec, thenPlay = true) {
   if (wtSlideAnimId) cancelAnimationFrame(wtSlideAnimId);
   const startSec = pbCurrentSec;
   const startTs = performance.now();
-  const duration = 320;
+  const duration = 280;
 
   if (thenPlay) {
     seekAllPbSlotsToEpoch(targetSec, true);
@@ -447,10 +476,10 @@ function wtZoomOut() {
 }
 
 function wtSecondsPerPixel(canvasWidth) {
-  return (wtAnimMajorMin * 3.2 * 60) / Math.max(1, canvasWidth);
+  return (wtAnimMajorMin * 4.5 * 60) / Math.max(1, canvasWidth);
 }
 
-function stopAllPbSlots() {
+function stopAllPbSlots(statusMsg = '已停止播放，拖动时间轴或点击播放按钮开始回放') {
   pbIsPlaying = false;
   pbSlots.forEach((s) => {
     try {
@@ -459,53 +488,111 @@ function stopAllPbSlots() {
       s.video.load();
     } catch {}
     s.video.classList.add('hidden-video');
+    if (s.overlayText) s.overlayText.textContent = '待命';
     s.overlay.classList.remove('hidden');
+    if (s.statusEl) s.statusEl.textContent = '待命';
     s.currentRec = null;
   });
   if ($('wtPlayPause')) $('wtPlayPause').textContent = '▶ 播放';
+  if ($('btnDownloadCurrent')) $('btnDownloadCurrent').classList.add('hidden');
+  if (statusMsg && $('playbackMeta')) $('playbackMeta').textContent = statusMsg;
+}
+
+function renderPbCameraList() {
+  const box = $('pbCamList');
+  if (!box) return;
+  if ($('pbSelectedCount')) $('pbSelectedCount').textContent = String(pbSelectedIds.size);
+  if (!devicesCache.length) {
+    box.innerHTML = '<div style="padding:12px;color:#64748b;font-size:12px;">暂无摄像机</div>';
+    return;
+  }
+  box.innerHTML = devicesCache.map((d) => {
+    const checked = pbSelectedIds.has(d.id);
+    return `
+      <label class="nvr-cam-item ${checked ? 'checked' : ''}" data-dev-id="${d.id}">
+        <input type="checkbox" ${checked ? 'checked' : ''} onchange="togglePbCamera(${d.id}, this.checked)" />
+        <span class="nvr-cam-dot ${d.status === 'online' ? 'online' : ''}"></span>
+        <span class="nvr-cam-name" title="${d.name}">${d.name}</span>
+      </label>
+    `;
+  }).join('');
+}
+
+window.togglePbCamera = function (id, checked) {
+  if (checked) pbSelectedIds.add(id);
+  else {
+    pbSelectedIds.delete(id);
+    if (pbSingleDeviceId === id) pbSingleDeviceId = null;
+  }
+  renderPbCameraList();
+  const wasPlaying = pbIsPlaying;
+  rebuildPlaybackGrid();
+  loadCalendarDates();
+  if (wasPlaying && pbSlots.length > 0) {
+    seekAllPbSlotsToEpoch(pbCurrentSec, true);
+  } else {
+    drawWebTimeline();
+  }
+};
+
+function computeDynamicGridDims(count) {
+  if (count <= 1) return { cols: 1, rows: 1 };
+  if (count === 2) return { cols: 2, rows: 1 };
+  if (count <= 4) return { cols: 2, rows: 2 };
+  if (count <= 6) return { cols: 3, rows: 2 };
+  if (count <= 9) return { cols: 3, rows: 3 };
+  if (count <= 12) return { cols: 4, rows: 3 };
+  return { cols: 4, rows: 4 };
 }
 
 function rebuildPlaybackGrid() {
-  stopAllPbSlots();
+  stopAllPbSlots('');
   const grid = $('playbackGrid');
-  grid.className = `pb-grid grid-${pbLayoutSize}`;
+  if (!grid) return;
   grid.innerHTML = '';
   pbSlots = [];
 
-  const filterDevId = Number($('recDevice').value || 0);
-  const targetDevs = filterDevId
-    ? devicesCache.filter((d) => d.id === filterDevId)
-    : devicesCache;
+  let visibleDevs = devicesCache.filter((d) => pbSelectedIds.has(d.id));
+  if (pbSingleDeviceId && visibleDevs.some((d) => d.id === pbSingleDeviceId)) {
+    visibleDevs = visibleDevs.filter((d) => d.id === pbSingleDeviceId);
+  }
 
-  if (!targetDevs.length) {
-    $('pbPageLabel').textContent = '1 / 1';
-    grid.innerHTML = '<div style="padding:40px;text-align:center;color:#94a3b8;">暂无摄像机</div>';
+  if (!visibleDevs.length) {
+    grid.style.gridTemplateColumns = '1fr';
+    grid.style.gridTemplateRows = '1fr';
+    grid.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;color:#64748b;font-size:14px;">请在右上角勾选至少一个摄像机</div>';
     return;
   }
 
-  const totalPages = Math.max(1, Math.ceil(targetDevs.length / pbLayoutSize));
-  if (pbPage >= totalPages) pbPage = 0;
-  $('pbPageLabel').textContent = `${pbPage + 1} / ${totalPages}`;
+  const { cols, rows } = computeDynamicGridDims(visibleDevs.length);
+  grid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+  grid.style.gridTemplateRows = `repeat(${rows}, minmax(0, 1fr))`;
 
-  const visibleDevs = targetDevs.slice(pbPage * pbLayoutSize, (pbPage + 1) * pbLayoutSize);
-const FILM_ICON_SVG = '<svg viewBox="0 0 24 24"><path d="M18,4v1h-2V4H8v1H6V4H4v16h2v-1h2v1h8v-1h2v1h2V4h-2zM8,17H6v-2h2v2zM8,13H6v-2h2v2zM8,9H6V7h2v2zM14,17h-4v-4h4v4zM14,11h-4V7h4v4zM18,17h-2v-2h2v2zM18,13h-2v-2h2v2zM18,9h-2V7h2v2z"/></svg>';
+  const FILM_ICON_SVG = '<svg viewBox="0 0 24 24"><path d="M18,4v1h-2V4H8v1H6V4H4v16h2v-1h2v1h8v-1h2v1h2V4h-2zM8,17H6v-2h2v2zM8,13H6v-2h2v2zM8,9H6V7h2v2zM14,17h-4v-4h4v4zM14,11h-4V7h4v4zM18,17h-2v-2h2v2zM18,13h-2v-2h2v2zM18,9h-2V7h2v2z"/></svg>';
 
   visibleDevs.forEach((dev) => {
     const cell = document.createElement('div');
-    cell.className = 'pb-cell';
+    cell.className = 'pb-cell' + (pbSingleDeviceId === dev.id ? ' active-single' : '');
+    cell.title = '双击放大 / 还原多画面';
     cell.innerHTML = `
-      <div class="pb-cell-head">
+      <div class="pb-cell-overlay-head">
         <span>${dev.name}</span>
-        <span class="pb-cell-status" style="color:#94a3b8;">待命</span>
+        <span class="pb-cell-status">待命</span>
       </div>
-      <div class="pb-cell-stage">
-        <video class="hidden-video" playsinline></video>
-        <div class="pb-empty-overlay">${FILM_ICON_SVG}<span class="pb-empty-text">拖动时间轴或点击录像开始回放</span></div>
-      </div>
+      <video class="hidden-video" playsinline></video>
+      <div class="pb-empty-overlay">${FILM_ICON_SVG}<span class="pb-empty-text">待命</span></div>
     `;
+    cell.ondblclick = () => {
+      const wasPlaying = pbIsPlaying;
+      pbSingleDeviceId = pbSingleDeviceId === dev.id ? null : dev.id;
+      rebuildPlaybackGrid();
+      if (wasPlaying) seekAllPbSlotsToEpoch(pbCurrentSec, true);
+      else drawWebTimeline();
+    };
     grid.appendChild(cell);
 
     const video = cell.querySelector('video');
+    video.muted = pbMuted;
     const overlay = cell.querySelector('.pb-empty-overlay');
     const overlayText = cell.querySelector('.pb-empty-text');
     const statusEl = cell.querySelector('.pb-cell-status');
@@ -513,7 +600,6 @@ const FILM_ICON_SVG = '<svg viewBox="0 0 24 24"><path d="M18,4v1h-2V4H8v1H6V4H4v
 
     video.addEventListener('timeupdate', () => {
       if (!wtDragging && pbIsPlaying && slot.currentRec && !video.paused) {
-        // Drive timeline from the first actively playing slot
         const primary = pbSlots.find((s) => s.currentRec && !s.video.paused);
         if (primary === slot) {
           pbCurrentSec = Math.floor(slot.currentRec._startSec + video.currentTime);
@@ -565,6 +651,7 @@ function seekSinglePbSlot(slot, epochSec, autoPlay) {
 
   const offsetSec = Math.max(0, epochSec - rec._startSec);
   const srcUrl = `${rec.file_url}?token=${encodeURIComponent(token)}`;
+  slot.video.muted = pbMuted;
   slot.video.classList.remove('hidden-video');
   slot.overlay.classList.add('hidden');
   slot.statusEl.textContent = `${rec.started_at.slice(11)} · ${rec.size_text}`;
@@ -600,26 +687,18 @@ function seekAllPbSlotsToEpoch(epochSec, autoPlay = true) {
   if (firstRec) {
     dl.href = `${firstRec.file_url}?token=${encodeURIComponent(token)}`;
     dl.classList.remove('hidden');
-    highlightRecItem(firstRec.id);
-    $('playbackMeta').textContent = `同步回放中 · ${formatTimeSec(epochSec)} (${firstRec.device_name})`;
+    $('playbackMeta').textContent = `${pbSelectedDate} · 同步回放中 (${firstRec.device_name})`;
   } else {
     dl.classList.add('hidden');
-    highlightRecItem(null);
-    $('playbackMeta').textContent = `${formatTimeSec(epochSec)} · 当前所有画面在该时段均无录像`;
+    $('playbackMeta').textContent = `${pbSelectedDate} ${formatTimeSec(epochSec)} · 当前勾选画面在该时段无录像`;
   }
   drawWebTimeline();
 }
 
 function visiblePbRecordings() {
   const ids = new Set(pbSlots.map((s) => s.device.id));
-  if (!ids.size) return pbRecordings;
+  if (!ids.size) return [];
   return pbRecordings.filter((r) => ids.has(r.device_id));
-}
-
-function visiblePbEvents() {
-  const ids = new Set(pbSlots.map((s) => s.device.id));
-  if (!ids.size) return pbEvents;
-  return pbEvents.filter((e) => ids.has(e.device_id));
 }
 
 function drawWebTimeline() {
@@ -629,7 +708,7 @@ function drawWebTimeline() {
   if (rect.width <= 0) return;
   const dpr = window.devicePixelRatio || 1;
   const w = Math.round(rect.width);
-  const h = 74;
+  const h = 62;
   if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
     canvas.width = w * dpr;
     canvas.height = h * dpr;
@@ -638,13 +717,13 @@ function drawWebTimeline() {
   ctx.save();
   ctx.scale(dpr, dpr);
 
-  ctx.fillStyle = '#111316';
+  ctx.fillStyle = '#0d1118';
   ctx.fillRect(0, 0, w, h);
 
-  const trackTop = 32;
-  const trackBottom = 70;
+  const trackTop = 28;
+  const trackBottom = 56;
   const trackH = trackBottom - trackTop;
-  ctx.fillStyle = '#2b2f36';
+  ctx.fillStyle = '#1e242e';
   ctx.fillRect(0, trackTop, w, trackH);
 
   const spp = wtSecondsPerPixel(w);
@@ -653,27 +732,19 @@ function drawWebTimeline() {
   const leftSec = pbCurrentSec - cx * spp;
   const rightSec = pbCurrentSec + cx * spp;
 
-  // Fine 45-degree diagonal hatch + future dark area + crisp sky-blue recording blocks
   ctx.save();
   ctx.beginPath();
   ctx.rect(0, trackTop, w, trackH);
   ctx.clip();
 
-  ctx.strokeStyle = '#393e47';
-  ctx.lineWidth = 1.2;
-  for (let hx = -trackH; hx < w + trackH; hx += 7) {
-    ctx.beginPath();
-    ctx.moveTo(hx, trackBottom);
-    ctx.lineTo(hx + trackH, trackTop);
-    ctx.stroke();
-  }
-
+  // Future dark shade
   const nowX = cx + (nowSec - pbCurrentSec) / spp;
   if (nowX < w) {
-    ctx.fillStyle = '#21242a';
+    ctx.fillStyle = '#141820';
     ctx.fillRect(Math.max(0, nowX), trackTop, w - Math.max(0, nowX), trackH);
   }
 
+  // Recording bars
   for (const rec of visiblePbRecordings()) {
     if (rec._endSec < leftSec - 60 || rec._startSec > rightSec + 60) continue;
     const rawSx = cx + (rec._startSec - pbCurrentSec) / spp;
@@ -682,13 +753,13 @@ function drawWebTimeline() {
     const sx = Math.max(0, rawSx);
     const ex = Math.min(w, rawSx + barW);
     if (ex <= 0 || sx >= w) continue;
-    ctx.fillStyle = rec.type === 'motion' ? '#38b6ff' : '#2563eb';
-    ctx.fillRect(sx, trackTop, ex - sx, trackH);
+    ctx.fillStyle = rec.type === 'motion' ? '#38b6ff' : '#22c55e';
+    ctx.fillRect(sx, trackTop + 2, ex - sx, trackH - 4);
   }
   ctx.restore();
 
   // Track top/bottom borders
-  ctx.strokeStyle = '#1c1f25';
+  ctx.strokeStyle = '#262e3a';
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(0, trackTop);
@@ -703,9 +774,9 @@ function drawWebTimeline() {
   const minorStep = Math.max(15, Math.floor(majorStep / subDiv));
   const firstT = Math.floor(leftSec / minorStep) * minorStep;
 
-  ctx.strokeStyle = '#6e7681';
-  ctx.fillStyle = '#8c95a0';
-  ctx.font = '11.5px -apple-system, sans-serif';
+  ctx.strokeStyle = '#64748b';
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '11px -apple-system, sans-serif';
   ctx.textAlign = 'center';
 
   for (let t = firstT; t <= rightSec + minorStep; t += minorStep) {
@@ -717,43 +788,76 @@ function drawWebTimeline() {
     ctx.lineTo(x, trackTop);
     ctx.stroke();
     if (isMajor) {
-      ctx.fillText(formatHmSec(t), x, trackTop - 10);
+      ctx.fillText(formatHmSec(t), x, trackTop - 9);
     }
   }
 
-  // Flush white center needle with subtle shadow
-  ctx.strokeStyle = 'rgba(0,0,0,0.45)';
-  ctx.lineWidth = 4.5;
+  // Yellow/Gold playhead needle (Hikvision NVR style)
+  ctx.strokeStyle = '#facc15';
+  ctx.lineWidth = 2.2;
   ctx.beginPath();
-  ctx.moveTo(cx, trackTop);
-  ctx.lineTo(cx, trackBottom);
-  ctx.stroke();
-
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  ctx.moveTo(cx, trackTop);
-  ctx.lineTo(cx, trackBottom);
+  ctx.moveTo(cx, 2);
+  ctx.lineTo(cx, trackBottom + 2);
   ctx.stroke();
 
   ctx.restore();
   $('wtTimeBubble').textContent = formatTimeSec(pbCurrentSec);
 }
 
-function highlightRecItem(id) {
-  document.querySelectorAll('.rec-item').forEach((el) => {
-    el.classList.toggle('active', Number(el.dataset.recId) === id);
-  });
+// ============================================================
+// 右下月历（有录像日期绿色高亮）
+// ============================================================
+async function loadCalendarDates() {
+  const ym = `${calViewYear}-${String(calViewMonth + 1).padStart(2, '0')}`;
+  const ids = [...pbSelectedIds].join(',');
+  try {
+    const data = await api(`/api/v1/recordings/dates?month=${encodeURIComponent(ym)}&device_ids=${encodeURIComponent(ids)}`);
+    pbRecDates = new Set(data.dates || []);
+  } catch {
+    pbRecDates = new Set();
+  }
+  renderCalendar();
 }
 
+function renderCalendar() {
+  const grid = $('pbCalGrid');
+  if (!grid) return;
+  $('calMonthLabel').textContent = `${calViewMonth + 1}月`;
+  $('calYearLabel').textContent = `${calViewYear}`;
+
+  const firstDow = new Date(calViewYear, calViewMonth, 1).getDay(); // 0=Sun..6=Sat
+  const daysInMonth = new Date(calViewYear, calViewMonth + 1, 0).getDate();
+  const today = todayStr();
+
+  let html = '';
+  for (let i = 0; i < firstDow; i++) {
+    html += '<div class="cal-day empty"></div>';
+  }
+  for (let d = 1; d <= daysInMonth; d++) {
+    const ds = `${calViewYear}-${String(calViewMonth + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const cls = ['cal-day'];
+    if (pbRecDates.has(ds)) cls.push('has-rec');
+    if (ds === pbSelectedDate) cls.push('selected');
+    if (ds === today) cls.push('today');
+    html += `<button type="button" class="${cls.join(' ')}" onclick="selectCalendarDate('${ds}')">${d}</button>`;
+  }
+  grid.innerHTML = html;
+}
+
+window.selectCalendarDate = function (dateStr) {
+  pbSelectedDate = dateStr;
+  renderCalendar();
+  loadRecordings();
+};
+
 async function loadRecordings() {
-  const date = $('recDate').value;
-  const devId = $('recDevice').value;
+  renderPbCameraList();
   rebuildPlaybackGrid();
+  loadCalendarDates();
 
   const [recs, evData] = await Promise.all([
-    api(`/api/v1/recordings?date=${encodeURIComponent(date)}&device_id=${devId}`),
-    api(`/api/v1/events?date=${encodeURIComponent(date)}&device_id=${devId}`)
+    api(`/api/v1/recordings?date=${encodeURIComponent(pbSelectedDate)}`),
+    api(`/api/v1/events?date=${encodeURIComponent(pbSelectedDate)}`)
   ]);
 
   pbRecordings = recs.map((r) => {
@@ -765,57 +869,54 @@ async function loadRecordings() {
   pbEvents = (evData.list || []).map((ev) => Object.assign({}, ev, { _sec: parseEpochSec(ev.created_at) }))
     .sort((a, b) => a._sec - b._sec);
 
-  const box = $('recList');
-  if (!pbRecordings.length) {
-    box.innerHTML = '<div style="padding:16px;color:#94a3b8">该日期暂无录像</div>';
+  const vis = visiblePbRecordings();
+  if (!vis.length) {
+    // Anchor timeline at noon of selected date
+    pbCurrentSec = parseEpochSec(`${pbSelectedDate} 12:00:00`);
+    $('playbackMeta').textContent = `${pbSelectedDate} · 当前勾选摄像机暂无录像`;
     drawWebTimeline();
     return;
   }
 
-  box.innerHTML = [...pbRecordings].reverse().map((r) => `
-    <div class="rec-item" data-rec-id="${r.id}" onclick="jumpRecById(${r.id})">
-      <div>
-        <div><strong>${r.device_name}</strong> · ${r.started_at.slice(11)}</div>
-        <div style="font-size:12px;color:#94a3b8">${r.type === 'motion' ? '移动侦测' : '连续录像'} · ${r.duration}秒 · ${r.size_text}</div>
-      </div>
-      <a class="btn small" href="${r.file_url}?token=${encodeURIComponent(token)}" download onclick="event.stopPropagation()">下载</a>
-    </div>
-  `).join('');
-
-  // 进入回放界面默认不自动播放：只将时间轴指针停在最新录像处待命
-  const latest = pbRecordings[pbRecordings.length - 1];
-  if (latest) {
-    pbCurrentSec = latest._startSec;
-  }
+  // 进入回放默认不自动播放，指针停在当天最新一段录像开头待命
+  const latest = vis[vis.length - 1];
+  pbCurrentSec = latest._startSec;
   $('btnDownloadCurrent').classList.add('hidden');
-  $('playbackMeta').textContent = `已加载 ${pbRecordings.length} 条录像，拖动时间轴或点击右侧录像开始播放`;
+  $('playbackMeta').textContent = `${pbSelectedDate} · 共 ${vis.length} 段录像，点击播放或拖动时间轴开始回放`;
   drawWebTimeline();
 }
 
-window.jumpRecById = function (id) {
-  const rec = pbRecordings.find((r) => r.id === id);
-  if (rec) wtAnimateToEpoch(rec._startSec, true);
-};
-
-// Timeline canvas mouse drag + wheel zoom
+// Timeline canvas mouse click / drag + wheel zoom
 const wtCanvas = $('webTimelineCanvas');
 wtCanvas.addEventListener('mousedown', (e) => {
   if (wtSlideAnimId) cancelAnimationFrame(wtSlideAnimId);
   wtDragging = true;
+  wtDragMoved = false;
+  wtDownX = e.clientX;
   wtLastX = e.clientX;
 });
 window.addEventListener('mousemove', (e) => {
   if (!wtDragging) return;
   const dx = e.clientX - wtLastX;
+  if (Math.abs(e.clientX - wtDownX) >= 4) wtDragMoved = true;
   wtLastX = e.clientX;
   const spp = wtSecondsPerPixel(wtCanvas.getBoundingClientRect().width);
   pbCurrentSec = Math.round(pbCurrentSec - dx * spp);
   drawWebTimeline();
 });
-window.addEventListener('mouseup', () => {
+window.addEventListener('mouseup', (e) => {
   if (!wtDragging) return;
   wtDragging = false;
-  seekAllPbSlotsToEpoch(pbCurrentSec, true);
+  if (!wtDragMoved) {
+    // Click-to-seek on timeline
+    const rect = wtCanvas.getBoundingClientRect();
+    const clickX = e.clientX - rect.left;
+    const spp = wtSecondsPerPixel(rect.width);
+    const target = Math.round(pbCurrentSec + (clickX - rect.width / 2) * spp);
+    wtAnimateToEpoch(target, true);
+  } else {
+    seekAllPbSlotsToEpoch(pbCurrentSec, true);
+  }
 });
 wtCanvas.addEventListener('wheel', (e) => {
   e.preventDefault();
@@ -823,6 +924,40 @@ wtCanvas.addEventListener('wheel', (e) => {
   else wtZoomOut();
 }, { passive: false });
 
+// Camera selection shortcuts
+$('btnPbSelectAll').onclick = () => {
+  devicesCache.forEach((d) => pbSelectedIds.add(d.id));
+  pbSingleDeviceId = null;
+  renderPbCameraList();
+  rebuildPlaybackGrid();
+  loadCalendarDates();
+  drawWebTimeline();
+};
+$('btnPbClearAll').onclick = () => {
+  pbSelectedIds.clear();
+  pbSingleDeviceId = null;
+  renderPbCameraList();
+  rebuildPlaybackGrid();
+  loadCalendarDates();
+  drawWebTimeline();
+};
+
+// Calendar navigation
+$('calPrevMonth').onclick = () => {
+  calViewMonth--;
+  if (calViewMonth < 0) { calViewMonth = 11; calViewYear--; }
+  loadCalendarDates();
+};
+$('calNextMonth').onclick = () => {
+  calViewMonth++;
+  if (calViewMonth > 11) { calViewMonth = 0; calViewYear++; }
+  loadCalendarDates();
+};
+$('calPrevYear').onclick = () => { calViewYear--; loadCalendarDates(); };
+$('calNextYear').onclick = () => { calViewYear++; loadCalendarDates(); };
+
+// Playback transport controls
+$('wtStop').onclick = () => stopAllPbSlots();
 $('wtPlayPause').onclick = () => {
   if (!pbSlots.some((s) => s.currentRec)) {
     seekAllPbSlotsToEpoch(pbCurrentSec, true);
@@ -837,9 +972,26 @@ $('wtPlayPause').onclick = () => {
   });
   $('wtPlayPause').textContent = pbIsPlaying ? '⏸ 暂停' : '▶ 播放';
 };
-$('wtSpeedSelect').onchange = () => {
-  wtSpeed = Number($('wtSpeedSelect').value) || 1.0;
-  pbSlots.forEach((s) => { s.video.playbackRate = wtSpeed; });
+$('wtSlowDown').onclick = () => {
+  if (wtSpeedIdx > 0) {
+    wtSpeedIdx--;
+    updateSpeedUI();
+  }
+};
+$('wtSpeedUp').onclick = () => {
+  if (wtSpeedIdx < WT_SPEEDS.length - 1) {
+    wtSpeedIdx++;
+    updateSpeedUI();
+  }
+};
+$('wtSpeedBadge').onclick = () => {
+  wtSpeedIdx = 2; // 1.0x
+  updateSpeedUI();
+};
+$('wtMute').onclick = () => {
+  pbMuted = !pbMuted;
+  $('wtMute').textContent = pbMuted ? '🔇' : '🔊';
+  pbSlots.forEach((s) => { s.video.muted = pbMuted; });
 };
 $('wtLatest').onclick = () => {
   const vis = visiblePbRecordings();
@@ -861,7 +1013,7 @@ $('wtZoomIn').onclick = wtZoomIn;
 $('wtZoomOut').onclick = wtZoomOut;
 window.addEventListener('resize', drawWebTimeline);
 
-// Live & Playback layout / pagination controls
+// Live layout / pagination controls
 $('liveLayoutSelect').onchange = () => {
   liveLayoutSize = Number($('liveLayoutSelect').value) || 2;
   livePage = 0;
@@ -876,29 +1028,6 @@ $('btnLiveNextPage').onclick = () => {
   const total = Math.max(1, Math.ceil(devicesCache.length / liveLayoutSize));
   livePage = (livePage + 1) % total;
   renderLiveGrid();
-};
-
-$('pbLayoutSelect').onchange = () => {
-  pbLayoutSize = Number($('pbLayoutSelect').value) || 2;
-  pbPage = 0;
-  rebuildPlaybackGrid();
-  drawWebTimeline();
-};
-$('btnPbPrevPage').onclick = () => {
-  const filterDevId = Number($('recDevice').value || 0);
-  const cnt = filterDevId ? 1 : devicesCache.length;
-  const total = Math.max(1, Math.ceil(cnt / pbLayoutSize));
-  pbPage = (pbPage - 1 + total) % total;
-  rebuildPlaybackGrid();
-  drawWebTimeline();
-};
-$('btnPbNextPage').onclick = () => {
-  const filterDevId = Number($('recDevice').value || 0);
-  const cnt = filterDevId ? 1 : devicesCache.length;
-  const total = Math.max(1, Math.ceil(cnt / pbLayoutSize));
-  pbPage = (pbPage + 1) % total;
-  rebuildPlaybackGrid();
-  drawWebTimeline();
 };
 
 async function loadEvents() {
@@ -927,12 +1056,12 @@ function renderTimeSyncStatus(info) {
     box.textContent = '尚未执行同步';
     return;
   }
-  const triggerMap = { startup: '启动自动校时', auto: '6小时定时校时', manual: '手动校时' };
+  const modeLabel = info.trigger === 'manual' ? '手动校时' : '自动校时';
   const detail = (info.results || []).map((r) =>
     r.ok ? `${r.name}: 成功` : `${r.name}: 失败(${r.error || '离线'})`
   ).join(' · ');
   box.innerHTML = `
-    <div><strong>最近同步：</strong>${info.synced_at}（${triggerMap[info.trigger] || info.trigger}）</div>
+    <div><strong>最后同步：</strong>${info.synced_at}（${modeLabel}）</div>
     <div><strong>时间来源：</strong>${info.source}</div>
     <div><strong>同步结果：</strong>${info.success}/${info.total} 成功${detail ? `（${detail}）` : ''}</div>
   `;
@@ -1019,12 +1148,15 @@ $('btnSaveSettings').onclick = async () => {
 };
 $('btnSyncTimeAll').onclick = async () => {
   const btn = $('btnSyncTimeAll');
+  const box = $('timeSyncStatus');
   btn.disabled = true;
   btn.textContent = '正在获取网络时间并同步...';
+  if (box) box.textContent = '正在获取网络时间并同步全部摄像机...';
   try {
     const info = await api('/api/v1/system/sync-time', { method: 'POST' });
     renderTimeSyncStatus(info);
   } catch (e) {
+    if (box) box.textContent = `同步失败：${e.message}`;
     alert(e.message);
   } finally {
     btn.disabled = false;

@@ -1,4 +1,4 @@
-# FnCam NVR（飞牛 NAS 仿群晖监控套件 + 仿 DS cam 手机端）
+# FnCam NVR（飞牛 NAS 监控套件 + 安卓手机端）
 
 ## 一、通过 GitHub Actions 云端一键生成「飞牛镜像 + 手机 APK」
 
@@ -7,7 +7,7 @@
 3. 在仓库 **Actions → set up a workflow yourself** 粘贴 `.github/workflows/build-all.yml` 的内容并提交。
 4. 等待约 2 分钟构建完成后，打开仓库首页右侧 **Releases**，直接下载两个成品：
    - **`fncam-nvr-amd64.tar`**：飞牛 NAS Docker 镜像包（免解压直接导入）
-   - **`fncam-dscam.apk`**：安卓手机端（仿群晖 DS cam）
+   - **`fncam-android.apk`**：安卓手机端
 
 ## 二、飞牛 NAS 10 秒部署
 

@@ -105,7 +105,8 @@ function buildEncodeArgs(device, globalQuality) {
 }
 
 /**
- * 内存环形预录缓存（/dev/shm），平时不写 NAS 硬盘，保留最近 ~16 秒 2s 切片
+ * 内存环形预录缓存（/dev/shm），平时不写 NAS 硬盘，持续生成无缝 2s 切片
+ * 使用 temp_file 保证每个可见 .ts 切片都已完整写完，并保留原生 RTP 时间戳避免卡顿跳秒
  */
 function startPreRecordBuffer(device) {
   stopPreRecordBuffer(device.id);
@@ -123,19 +124,19 @@ function startPreRecordBuffer(device) {
     const db = store.getDb();
     const quality = db.settings.record_quality || 'copy';
     const playlist = path.join(dir, 'ring.m3u8');
-    const segPattern = path.join(dir, 'pre_%05d.ts');
+    const segPattern = path.join(dir, 'pre_%06d.ts');
 
     const args = [
       '-hide_banner', '-loglevel', 'error', '-y',
-      '-use_wallclock_as_timestamps', '1',
+      '-fflags', '+genpts+discardcorrupt',
       '-rtsp_transport', 'tcp',
       '-i', getInputUrl(device),
       '-map', '0:v:0', '-map', '0:a:0?',
       ...buildEncodeArgs(device, quality),
       '-f', 'hls',
       '-hls_time', '2',
-      '-hls_list_size', '8',
-      '-hls_flags', 'delete_segments+omit_endlist',
+      '-hls_list_size', '12',
+      '-hls_flags', 'delete_segments+omit_endlist+temp_file',
       '-hls_segment_filename', segPattern,
       playlist
     ];
@@ -167,35 +168,22 @@ function stopPreRecordBuffer(deviceId) {
   try { fs.rmSync(state.dir, { recursive: true, force: true }); } catch {}
 }
 
-function snapshotPreRollSegments(deviceId, preSec, workDir) {
-  if (preSec <= 0) return [];
-  const state = preRecordBuffers.get(deviceId);
-  if (!state || !fs.existsSync(state.dir)) return [];
-
-  const maxSegments = Math.max(1, Math.ceil(preSec / 2));
+function listCompletedRingSegments(dir) {
+  if (!dir || !fs.existsSync(dir)) return [];
   try {
-    const files = fs.readdirSync(state.dir)
-      .filter((f) => f.endsWith('.ts'))
+    return fs.readdirSync(dir)
+      .filter((f) => f.endsWith('.ts') && !f.endsWith('.tmp'))
       .map((f) => {
-        const full = path.join(state.dir, f);
-        const st = fs.statSync(full);
-        return { name: f, full, mtimeMs: st.mtimeMs, size: st.size };
+        const full = path.join(dir, f);
+        try {
+          const st = fs.statSync(full);
+          return { name: f, full, mtimeMs: st.mtimeMs, size: st.size };
+        } catch {
+          return null;
+        }
       })
-      .filter((f) => f.size > 2048)
-      .sort((a, b) => a.mtimeMs - b.mtimeMs);
-
-    // Exclude the newest segment if still being written when multiple exist
-    const completed = files.length > 1 ? files.slice(0, -1) : files;
-    const picked = completed.slice(-maxSegments);
-    const copied = [];
-    picked.forEach((f, idx) => {
-      const dst = path.join(workDir, `pre_${String(idx).padStart(3, '0')}.ts`);
-      try {
-        fs.copyFileSync(f.full, dst);
-        copied.push(dst);
-      } catch {}
-    });
-    return copied;
+      .filter((f) => f && f.size > 1024)
+      .sort((a, b) => (a.mtimeMs - b.mtimeMs) || a.name.localeCompare(b.name));
   } catch {
     return [];
   }
@@ -212,9 +200,11 @@ function stitchSegmentsToMp4(tsFiles, outputMp4) {
 
     const args = [
       '-hide_banner', '-loglevel', 'error', '-y',
+      '-fflags', '+genpts',
       '-f', 'concat', '-safe', '0',
       '-i', listPath,
       '-c', 'copy',
+      '-avoid_negative_ts', 'make_zero',
       '-movflags', '+faststart',
       outputMp4
     ];
@@ -232,7 +222,6 @@ function stitchSegmentsToMp4(tsFiles, outputMp4) {
 
 function startMotionRecording(device) {
   const db = store.getDb();
-  const quality = db.settings.record_quality || 'copy';
   const preSec = Math.max(0, Math.min(15, Number(db.settings.pre_record_seconds ?? 5)));
   const dateDir = store.nowStr().slice(0, 10);
   const dir = path.join(config.recordingsDir, `cam_${device.id}`, dateDir);
@@ -241,15 +230,44 @@ function startMotionRecording(device) {
   const workDir = path.join(shmBaseDir(), `job_${device.id}_${Date.now()}`);
   fs.mkdirSync(workDir, { recursive: true });
 
-  const preFiles = snapshotPreRollSegments(device.id, preSec, workDir);
-  const actualPreSec = preFiles.length * 2;
+  const ringState = preRecordBuffers.get(device.id);
   const triggerMs = Date.now();
+  const collectedKeys = new Set();
+  const copiedFiles = [];
+  let seq = 0;
+
+  const copySegment = (seg) => {
+    const key = `${seg.name}_${Math.floor(seg.mtimeMs)}`;
+    if (collectedKeys.has(key)) return false;
+    const dst = path.join(workDir, `seg_${String(seq++).padStart(6, '0')}.ts`);
+    try {
+      fs.copyFileSync(seg.full, dst);
+      collectedKeys.add(key);
+      copiedFiles.push(dst);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // 从同一个常驻环形缓存取预录切片（0 断档、不另起第二路 FFmpeg）
+  const existing = ringState ? listCompletedRingSegments(ringState.dir) : [];
+  let baselineMtimeMs = triggerMs - 2500;
+  if (preSec > 0 && existing.length > 0) {
+    const maxPreSegments = Math.max(1, Math.ceil(preSec / 2));
+    const picked = existing.slice(-maxPreSegments);
+    picked.forEach(copySegment);
+    baselineMtimeMs = picked[picked.length - 1].mtimeMs;
+  } else if (existing.length > 0) {
+    baselineMtimeMs = existing[existing.length - 1].mtimeMs;
+  }
+
+  const actualPreSec = preSec > 0 ? copiedFiles.length * 2 : 0;
   const effectiveStartMs = triggerMs - actualPreSec * 1000;
 
   const ts = store.nowStr(new Date(effectiveStartMs)).replace(/[: ]/g, '-');
   const fileName = `motion_${ts}.mp4`;
   const finalMp4Path = path.join(dir, fileName);
-  const postTsPath = path.join(workDir, 'post.ts');
 
   const recId = store.allocId('recordings');
   const rec = {
@@ -268,40 +286,51 @@ function startMotionRecording(device) {
   db.recordings.push(rec);
   store.saveDb();
 
-  const args = [
-    '-hide_banner', '-loglevel', 'warning', '-y',
-    '-use_wallclock_as_timestamps', '1',
-    '-rtsp_transport', 'tcp',
-    '-i', getInputUrl(device),
-    '-map', '0:v:0', '-map', '0:a:0?',
-    ...buildEncodeArgs(device, quality),
-    '-f', 'mpegts',
-    postTsPath
-  ];
+  const collectNewSegments = () => {
+    const curRing = preRecordBuffers.get(device.id);
+    if (!curRing) return;
+    const files = listCompletedRingSegments(curRing.dir);
+    for (const seg of files) {
+      if (seg.mtimeMs >= baselineMtimeMs) {
+        if (copySegment(seg)) {
+          baselineMtimeMs = Math.max(baselineMtimeMs, seg.mtimeMs);
+        }
+      }
+    }
+  };
 
-  const proc = spawn(config.ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-  activeRecProcs.set(recId, { proc, filePath: finalMp4Path, deviceId: device.id, startedAtMs: effectiveStartMs });
+  const pollTimer = setInterval(collectNewSegments, 700);
+  let finished = false;
 
-  const finish = async () => {
+  const stopAndFinish = async () => {
+    if (finished) return;
+    finished = true;
+    clearInterval(pollTimer);
     activeRecProcs.delete(recId);
-    await stitchSegmentsToMp4([...preFiles, postTsPath], finalMp4Path);
+    collectNewSegments();
+    await stitchSegmentsToMp4(copiedFiles, finalMp4Path);
     try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
     finalizeRecording(recId, finalMp4Path, effectiveStartMs);
   };
 
-  proc.on('close', () => { finish(); });
-  proc.on('error', (err) => {
-    console.error(`[recorder] motion rec error cam_${device.id}:`, err.message);
-    finish();
+  activeRecProcs.set(recId, {
+    proc: null,
+    stop: stopAndFinish,
+    filePath: finalMp4Path,
+    deviceId: device.id,
+    startedAtMs: effectiveStartMs
   });
 
-  console.log(`[recorder] 移动侦测开始录像: ${device.name} (含预录 ${actualPreSec}s) -> ${fileName}`);
+  console.log(`[recorder] 移动侦测开始录像(无缝切片): ${device.name} (含预录 ${actualPreSec}s) -> ${fileName}`);
   return recId;
 }
 
 function stopRecordingById(recId) {
   const entry = activeRecProcs.get(recId);
-  if (entry) {
+  if (!entry) return;
+  if (typeof entry.stop === 'function') {
+    entry.stop();
+  } else if (entry.proc) {
     safeKill(entry.proc);
   }
 }
@@ -574,18 +603,19 @@ function startContinuousRecorder(device) {
     store.saveDb();
 
     const args = [
-      '-hide_banner', '-loglevel', 'warning', '-y',
-      '-use_wallclock_as_timestamps', '1',
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-fflags', '+genpts+discardcorrupt',
       '-rtsp_transport', 'tcp',
       '-i', getInputUrl(device),
       '-t', String(segSec),
       '-map', '0:v:0', '-map', '0:a:0?',
       ...buildEncodeArgs(device, quality),
+      '-avoid_negative_ts', 'make_zero',
       '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
       filePath
     ];
 
-    const proc = spawn(config.ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    const proc = spawn(config.ffmpegPath, args, { stdio: 'ignore' });
     state.proc = proc;
     activeRecProcs.set(recId, { proc, filePath, deviceId: device.id, startedAtMs: startMs });
 

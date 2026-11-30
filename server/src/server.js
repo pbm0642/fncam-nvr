@@ -206,7 +206,7 @@ function serveStaticFile(res, filePath) {
   const ext = path.extname(filePath).toLowerCase();
   res.writeHead(200, {
     'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600'
+    'Cache-Control': ['.html', '.js', '.css'].includes(ext) ? 'no-cache' : 'public, max-age=3600'
   });
   fs.createReadStream(filePath).pipe(res);
   return true;
@@ -453,6 +453,26 @@ async function handleRequest(req, res) {
         return ok(res, { snapshot_url: url });
       }
 
+      // Recording dates for calendar green highlight
+      if (pathname === '/api/v1/recordings/dates' && method === 'GET') {
+        const db = store.getDb();
+        const month = urlObj.searchParams.get('month') || '';
+        const devIdsRaw = urlObj.searchParams.get('device_ids') || '';
+        const devIdSet = devIdsRaw
+          ? new Set(devIdsRaw.split(',').map((x) => parseInt(x, 10)).filter((x) => x > 0))
+          : null;
+        const dateSet = new Set();
+        for (const r of db.recordings) {
+          if (r.status !== 'done') continue;
+          if (devIdSet && devIdSet.size > 0 && !devIdSet.has(r.device_id)) continue;
+          const d = (r.started_at || '').slice(0, 10);
+          if (!d) continue;
+          if (month && !d.startsWith(month)) continue;
+          dateSet.add(d);
+        }
+        return ok(res, { dates: [...dateSet].sort() });
+      }
+
       // Recordings list
       if (pathname === '/api/v1/recordings' && method === 'GET') {
         const db = store.getDb();
@@ -567,7 +587,7 @@ async function handleRequest(req, res) {
 
       // System time sync (network NTP -> all cameras simultaneously)
       if (pathname === '/api/v1/system/sync-time' && method === 'GET') {
-        return ok(res, lastTimeSync);
+        return ok(res, lastTimeSync || store.getDb().last_time_sync || null);
       }
 
       if (pathname === '/api/v1/system/sync-time' && method === 'POST') {
@@ -608,6 +628,11 @@ async function handleRequest(req, res) {
 
 let lastTimeSync = null;
 
+function formatLocalDateTime(d) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 async function syncAllCamerasTime(trigger = 'auto') {
   const db = store.getDb();
   const netTime = await onvifEvents.fetchNetworkTime();
@@ -630,13 +655,15 @@ async function syncAllCamerasTime(trigger = 'auto') {
 
   const successCount = results.filter((r) => r.ok).length;
   lastTimeSync = {
-    synced_at: store.formatDateTime(new Date(netTime.epochMs)),
+    synced_at: formatLocalDateTime(new Date(netTime.epochMs)),
     source: netTime.source,
     trigger,
     total: results.length,
     success: successCount,
     results
   };
+  db.last_time_sync = lastTimeSync;
+  store.saveDb();
   console.log(
     `[time-sync] (${trigger}) ${lastTimeSync.synced_at} [${lastTimeSync.source}] -> ${successCount}/${results.length} 成功`
   );
