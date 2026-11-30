@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const dgram = require('dgram');
 
 function parseRtspCredentials(rtspUrl) {
   if (!rtspUrl) return null;
@@ -62,6 +63,7 @@ function wrapSoap(headerXml, bodyXml) {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
             xmlns:tds="http://www.onvif.org/ver10/device/wsdl"
+            xmlns:tt="http://www.onvif.org/ver10/schema"
             xmlns:tev="http://www.onvif.org/ver10/events/wsdl"
             xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2"
             xmlns:wsa="http://www.w3.org/2005/08/addressing">
@@ -207,6 +209,104 @@ function createOnvifMotionWatcher(opts) {
   };
 }
 
+function queryNtpTime(host, timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    const client = dgram.createSocket('udp4');
+    const packet = Buffer.alloc(48);
+    packet[0] = 0x1b; // LI=0, VN=3, Mode=3 (Client)
+    let done = false;
+    const finish = (err, val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { client.close(); } catch {}
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const timer = setTimeout(() => finish(new Error(`NTP timeout (${host})`)), timeoutMs);
+    client.once('error', (err) => finish(err));
+    client.once('message', (msg) => {
+      if (!msg || msg.length < 48) {
+        return finish(new Error('Invalid NTP response'));
+      }
+      const ntpEpochOffset = 2208988800; // 1900 -> 1970
+      const secs = msg.readUInt32BE(40) - ntpEpochOffset;
+      const frac = msg.readUInt32BE(44);
+      if (secs < 1700000000) {
+        return finish(new Error('Invalid NTP timestamp'));
+      }
+      const ms = Math.round((frac * 1000) / 0x100000000);
+      finish(null, secs * 1000 + ms);
+    });
+    client.send(packet, 0, packet.length, 123, host, (err) => {
+      if (err) finish(err);
+    });
+  });
+}
+
+async function fetchNetworkTime() {
+  const ntpServers = ['ntp.aliyun.com', 'ntp.tencent.com', 'cn.pool.ntp.org', 'time.apple.com'];
+  for (const host of ntpServers) {
+    try {
+      const epochMs = await queryNtpTime(host, 3000);
+      return { epochMs, source: `NTP (${host})` };
+    } catch {
+      // try next NTP server
+    }
+  }
+  // HTTP Date header fallback if UDP 123 is blocked
+  for (const url of ['https://www.baidu.com', 'http://www.baidu.com']) {
+    try {
+      const r = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(3000) });
+      const dateHdr = r.headers.get('date');
+      if (dateHdr) {
+        const ms = Date.parse(dateHdr);
+        if (!Number.isNaN(ms) && ms > 1700000000000) {
+          return { epochMs: ms, source: 'HTTP 网络时间' };
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return { epochMs: Date.now(), source: 'NAS 本机时间（离线回退）' };
+}
+
+async function syncCameraTime(rtspUrl, onvifPort = 80, targetDate = new Date()) {
+  const creds = parseRtspCredentials(rtspUrl);
+  if (!creds || !creds.host) {
+    return { ok: false, error: '无法从 RTSP 解析摄像机 IP' };
+  }
+  const url = `http://${creds.host}:${Number(onvifPort || 80)}/onvif/device_service`;
+  const d = targetDate instanceof Date ? targetDate : new Date(targetDate);
+  const body = `<tds:SetSystemDateAndTime>
+    <tds:DateTimeType>Manual</tds:DateTimeType>
+    <tds:DaylightSavings>false</tds:DaylightSavings>
+    <tds:TimeZone><tt:TZ>GMT+08:00</tt:TZ></tds:TimeZone>
+    <tds:UTCDateTime>
+      <tt:Time>
+        <tt:Hour>${d.getUTCHours()}</tt:Hour>
+        <tt:Minute>${d.getUTCMinutes()}</tt:Minute>
+        <tt:Second>${d.getUTCSeconds()}</tt:Second>
+      </tt:Time>
+      <tt:Date>
+        <tt:Year>${d.getUTCFullYear()}</tt:Year>
+        <tt:Month>${d.getUTCMonth() + 1}</tt:Month>
+        <tt:Day>${d.getUTCDate()}</tt:Day>
+      </tt:Date>
+    </tds:UTCDateTime>
+  </tds:SetSystemDateAndTime>`;
+  const xml = wrapSoap(buildHeader(creds.username, creds.password), body);
+  const res = await soapPost(url, xml, 6000);
+  if (res.ok) {
+    return { ok: true };
+  }
+  const reason = extractTag(res.text, 'Text') || `HTTP ${res.status}`;
+  return { ok: false, error: reason };
+}
+
 module.exports = {
-  createOnvifMotionWatcher
+  createOnvifMotionWatcher,
+  fetchNetworkTime,
+  syncCameraTime
 };

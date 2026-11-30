@@ -6,6 +6,7 @@ const config = require('./config');
 const store = require('./store');
 const mediamtx = require('./mediamtx');
 const recorder = require('./recorder');
+const onvifEvents = require('./onvif-events');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 
@@ -564,6 +565,16 @@ async function handleRequest(req, res) {
         return ok(res, s, '设置已保存');
       }
 
+      // System time sync (network NTP -> all cameras simultaneously)
+      if (pathname === '/api/v1/system/sync-time' && method === 'GET') {
+        return ok(res, lastTimeSync);
+      }
+
+      if (pathname === '/api/v1/system/sync-time' && method === 'POST') {
+        const result = await syncAllCamerasTime('manual');
+        return ok(res, result, '时间同步完成');
+      }
+
       // System info
       if (pathname === '/api/v1/system/info' && method === 'GET') {
         const db = store.getDb();
@@ -595,6 +606,43 @@ async function handleRequest(req, res) {
   serveStaticFile(res, path.join(PUBLIC_DIR, 'index.html'));
 }
 
+let lastTimeSync = null;
+
+async function syncAllCamerasTime(trigger = 'auto') {
+  const db = store.getDb();
+  const netTime = await onvifEvents.fetchNetworkTime();
+  const fetchedAt = Date.now();
+  const devices = db.devices || [];
+
+  const results = await Promise.all(
+    devices.map(async (dev) => {
+      const rtsp = store.decryptText(dev.rtsp_url_enc);
+      const targetDate = new Date(netTime.epochMs + (Date.now() - fetchedAt));
+      const r = await onvifEvents.syncCameraTime(rtsp, dev.onvif_port || 80, targetDate);
+      return {
+        id: dev.id,
+        name: dev.name,
+        ok: r.ok,
+        error: r.error || ''
+      };
+    })
+  );
+
+  const successCount = results.filter((r) => r.ok).length;
+  lastTimeSync = {
+    synced_at: store.formatDateTime(new Date(netTime.epochMs)),
+    source: netTime.source,
+    trigger,
+    total: results.length,
+    success: successCount,
+    results
+  };
+  console.log(
+    `[time-sync] (${trigger}) ${lastTimeSync.synced_at} [${lastTimeSync.source}] -> ${successCount}/${results.length} 成功`
+  );
+  return lastTimeSync;
+}
+
 async function bootstrapDevices() {
   const db = store.getDb();
   // Clean up any stale "recording" rows from previous unexpected shutdown
@@ -616,6 +664,8 @@ async function bootstrapDevices() {
     await mediamtx.syncDevice(dev, rtsp);
     recorder.applyDeviceWorkers(dev);
   }
+  // Sync all cameras to network time once after startup
+  syncAllCamerasTime('startup').catch((e) => console.error('[time-sync] startup error:', e.message));
 }
 
 const server = http.createServer(handleRequest);
@@ -625,4 +675,7 @@ server.listen(config.port, '0.0.0.0', () => {
   bootstrapDevices();
   setInterval(() => recorder.tickSchedules(), 60 * 1000);
   setInterval(() => recorder.runStorageCleanup(), 10 * 60 * 1000);
+  setInterval(() => {
+    syncAllCamerasTime('auto').catch((e) => console.error('[time-sync] auto error:', e.message));
+  }, 6 * 60 * 60 * 1000);
 });

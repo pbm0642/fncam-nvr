@@ -920,6 +920,24 @@ async function loadEvents() {
   `).join('');
 }
 
+function renderTimeSyncStatus(info) {
+  const box = $('timeSyncStatus');
+  if (!box) return;
+  if (!info) {
+    box.textContent = '尚未执行同步';
+    return;
+  }
+  const triggerMap = { startup: '启动自动校时', auto: '6小时定时校时', manual: '手动校时' };
+  const detail = (info.results || []).map((r) =>
+    r.ok ? `${r.name}: 成功` : `${r.name}: 失败(${r.error || '离线'})`
+  ).join(' · ');
+  box.innerHTML = `
+    <div><strong>最近同步：</strong>${info.synced_at}（${triggerMap[info.trigger] || info.trigger}）</div>
+    <div><strong>时间来源：</strong>${info.source}</div>
+    <div><strong>同步结果：</strong>${info.success}/${info.total} 成功${detail ? `（${detail}）` : ''}</div>
+  `;
+}
+
 async function loadSettings() {
   const s = await api('/api/v1/settings');
   $('setSensitivity').value = s.motion_sensitivity;
@@ -928,6 +946,10 @@ async function loadSettings() {
   $('setQuality').value = s.record_quality;
   $('setKeepDays').value = s.keep_days;
   $('setMaxGb').value = s.max_storage_gb;
+  try {
+    const syncInfo = await api('/api/v1/system/sync-time');
+    renderTimeSyncStatus(syncInfo);
+  } catch {}
 }
 
 // Event bindings
@@ -993,6 +1015,20 @@ $('btnSaveSettings').onclick = async () => {
     alert('设置已保存，立即生效！');
   } catch (e) {
     alert(e.message);
+  }
+};
+$('btnSyncTimeAll').onclick = async () => {
+  const btn = $('btnSyncTimeAll');
+  btn.disabled = true;
+  btn.textContent = '正在获取网络时间并同步...';
+  try {
+    const info = await api('/api/v1/system/sync-time', { method: 'POST' });
+    renderTimeSyncStatus(info);
+  } catch (e) {
+    alert(e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '立即同步全部摄像机时间';
   }
 };
 $('btnChangePwd').onclick = async () => {
