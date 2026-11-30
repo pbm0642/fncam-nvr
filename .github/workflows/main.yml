@@ -38,7 +38,7 @@ jobs:
             echo "Detected keystore alias: $ALIAS"
             echo "FNCAM_KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
           else
-            echo "No FNCAM_KEYSTORE_BASE64 secret set, using default debug keystore."
+            echo "FNCAM_KEYSTORE_BASE64 not set, using default debug keystore"
           fi
 
       - name: Set up Gradle
@@ -51,7 +51,7 @@ jobs:
         run: |
           gradle assembleDebug --no-daemon
           cp app/build/outputs/apk/debug/app-debug.apk ../fncam-android.apk
-          ls -lh ../fncam-dscam.apk
+          ls -lh ../fncam-android.apk
 
       - name: Publish Docker image & APK to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -60,5 +60,5 @@ jobs:
           name: FnCam NVR 飞牛镜像 & 手机端 APK (最新构建)
           files: |
             fncam-nvr-amd64.tar
-            fncam-dscam.apk
+            fncam-android.apk
           make_latest: true
