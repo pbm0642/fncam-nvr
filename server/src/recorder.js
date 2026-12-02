@@ -128,7 +128,10 @@ function startPreRecordBuffer(device) {
 
     const args = [
       '-hide_banner', '-loglevel', 'error', '-y',
-      '-fflags', '+genpts+discardcorrupt',
+      '-fflags', '+nobuffer+genpts+discardcorrupt',
+      '-flags', 'low_delay',
+      '-probesize', '32768',
+      '-analyzeduration', '500000',
       '-rtsp_transport', 'tcp',
       '-i', getInputUrl(device),
       '-map', '0:v:0', '-map', '0:a:0?',
@@ -234,6 +237,7 @@ function startMotionRecording(device) {
   const triggerMs = Date.now();
   const collectedKeys = new Set();
   const copiedFiles = [];
+  let lastSegMtimeMs = 0;
   let seq = 0;
 
   const copySegment = (seg) => {
@@ -244,6 +248,7 @@ function startMotionRecording(device) {
       fs.copyFileSync(seg.full, dst);
       collectedKeys.add(key);
       copiedFiles.push(dst);
+      if (seg.mtimeMs > lastSegMtimeMs) lastSegMtimeMs = seg.mtimeMs;
       return true;
     } catch {
       return false;
@@ -310,7 +315,7 @@ function startMotionRecording(device) {
     collectNewSegments();
     await stitchSegmentsToMp4(copiedFiles, finalMp4Path);
     try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
-    finalizeRecording(recId, finalMp4Path, effectiveStartMs);
+    await finalizeRecording(recId, finalMp4Path, effectiveStartMs, lastSegMtimeMs);
   };
 
   activeRecProcs.set(recId, {
@@ -335,11 +340,38 @@ function stopRecordingById(recId) {
   }
 }
 
-function finalizeRecording(recId, filePath, startMs) {
+function probeDurationSec(filePath) {
+  return new Promise((resolve) => {
+    const ffprobeBin = config.ffmpegPath && config.ffmpegPath.endsWith('ffmpeg')
+      ? config.ffmpegPath.replace(/ffmpeg$/, 'ffprobe')
+      : 'ffprobe';
+    const args = [
+      '-v', 'error',
+      '-show_entries', 'format=duration',
+      '-of', 'default=noprint_wrappers=1:nokey=1',
+      filePath
+    ];
+    let out = '';
+    const p = spawn(ffprobeBin, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    const timer = setTimeout(() => safeKill(p), 5000);
+    p.stdout.on('data', (chunk) => { out += chunk.toString('utf8'); });
+    p.on('close', () => {
+      clearTimeout(timer);
+      const val = parseFloat(out.trim());
+      resolve(Number.isFinite(val) && val > 0.5 ? val : null);
+    });
+    p.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+  });
+}
+
+async function finalizeRecording(recId, filePath, startMs, exactEndMs = 0) {
   const db = store.getDb();
   const rec = db.recordings.find((r) => r.id === recId);
   if (!rec) return;
-  const endMs = Date.now();
+  const endMs = exactEndMs > 0 ? exactEndMs : Date.now();
   const exists = fs.existsSync(filePath);
   const size = exists ? fs.statSync(filePath).size : 0;
   if (!exists || size < 1024) {
@@ -348,12 +380,19 @@ function finalizeRecording(recId, filePath, startMs) {
     store.saveDb();
     return;
   }
+
+  // 用 ffprobe 读出 MP4 真实精确时长，结合最后一个切片落盘时间反推真实起点，消除关键帧间隔导致的多路回放时间错位
+  const probedSec = await probeDurationSec(filePath);
+  const finalDurationSec = probedSec ? Math.max(1, Math.round(probedSec)) : Math.max(1, Math.round((endMs - startMs) / 1000));
+  const finalStartMs = probedSec ? Math.round(endMs - probedSec * 1000) : startMs;
+
   rec.status = 'done';
   rec.size = size;
-  rec.duration = Math.max(1, Math.round((endMs - startMs) / 1000));
+  rec.duration = finalDurationSec;
+  rec.started_at = store.nowStr(new Date(finalStartMs));
   rec.ended_at = store.nowStr(new Date(endMs));
   store.saveDb();
-  console.log(`[recorder] 录像完成 #${recId}: ${rec.duration}s (${store.formatSize(size)})`);
+  console.log(`[recorder] 录像完成 #${recId}: ${rec.started_at} ~ ${rec.ended_at} (${rec.duration}s, ${store.formatSize(size)})`);
 }
 
 function triggerMotionHit(device, state, detailText) {
@@ -494,18 +533,24 @@ function analyzeFrame(device, state, frame) {
   }
 
   const db = store.getDb();
+  const liveDev = db.devices.find((d) => d.id === device.id) || device;
   const sensitivity = Math.max(1, Math.min(100, Number(db.settings.motion_sensitivity || 12)));
   const ratioThreshold = sensitivity / 1000;
 
   // 16x9 ROI 掩码（160x90 画面正好对应每格 10x10 像素）
-  const roi = typeof device.motion_roi === 'string' && device.motion_roi.length === 144
-    ? device.motion_roi
+  const roi = typeof liveDev.motion_roi === 'string' && liveDev.motion_roi.length === 144
+    ? liveDev.motion_roi
     : null;
 
-  let changed = 0;
-  let activePixels = 0;
+  const irGlareFilter = Boolean(liveDev.ir_glare_filter);
+  const irGlareThreshold = Math.max(180, Math.min(254, Number(liveDev.ir_glare_threshold || 235)));
+  const thinLineFilter = Boolean(liveDev.thin_line_filter);
+
   const W = 160;
   const H = 90;
+  let activePixels = 0;
+  let changed = 0;
+  const diffMask = thinLineFilter ? new Uint8Array(W * H) : null;
 
   for (let y = 0; y < H; y++) {
     const cellRow = (y / 10) | 0;
@@ -515,20 +560,46 @@ function analyzeFrame(device, state, frame) {
         const cellCol = (x / 10) | 0;
         if (roi[cellRow * 16 + cellCol] !== '1') continue;
       }
-      activePixels++;
       const idx = rowOffset + x;
-      const diff = Math.abs(frame[idx] - state.prevFrame[idx]);
-      if (diff > 24) changed++;
+      const curVal = frame[idx];
+      const prevVal = state.prevFrame[idx];
+      // 忽略近距红外过曝死白反光区域（如镜头前晾衣架、支架反光）
+      if (irGlareFilter && (curVal >= irGlareThreshold || prevVal >= irGlareThreshold)) {
+        continue;
+      }
+      activePixels++;
+      const diff = Math.abs(curVal - prevVal);
+      if (diff > 24) {
+        if (diffMask) diffMask[idx] = 1;
+        else changed++;
+      }
     }
   }
+
+  // 过滤细线条（衣架/电线/蜘蛛丝）与孤立飞虫：要求 3x3 邻域内至少 5 个变化像素形成实心块
+  if (diffMask) {
+    for (let y = 1; y < H - 1; y++) {
+      const row = y * W;
+      for (let x = 1; x < W - 1; x++) {
+        const idx = row + x;
+        if (!diffMask[idx]) continue;
+        const neighbors =
+          diffMask[idx - W - 1] + diffMask[idx - W] + diffMask[idx - W + 1] +
+          diffMask[idx - 1]     + 1                 + diffMask[idx + 1] +
+          diffMask[idx + W - 1] + diffMask[idx + W] + diffMask[idx + W + 1];
+        if (neighbors >= 5) changed++;
+      }
+    }
+  }
+
   state.prevFrame = Buffer.from(frame);
 
   if (activePixels === 0) return;
   const ratio = changed / activePixels;
 
   // 抗干扰判断：>55% 区域瞬间突变通常是开灯/夜视红外切换/强车灯闪烁
-  const antiInterference = device.anti_interference !== false;
-  const triggerOnInterference = Boolean(device.trigger_on_interference);
+  const antiInterference = liveDev.anti_interference !== false;
+  const triggerOnInterference = Boolean(liveDev.trigger_on_interference);
   if (antiInterference && ratio >= 0.55) {
     if (!triggerOnInterference) {
       state.consecutiveHits = 0;
@@ -541,7 +612,7 @@ function analyzeFrame(device, state, frame) {
     // 抗干扰开启时要求连续 2 帧（2 秒）检测到移动，滤掉飞虫/瞬间闪光
     const minHits = antiInterference ? 2 : 1;
     if (state.consecutiveHits >= minHits) {
-      triggerMotionHit(device, state, `检测到画面移动 (${(ratio * 100).toFixed(1)}%)`);
+      triggerMotionHit(liveDev, state, `检测到画面移动 (${(ratio * 100).toFixed(1)}%)`);
     }
   } else {
     state.consecutiveHits = 0;
@@ -604,7 +675,10 @@ function startContinuousRecorder(device) {
 
     const args = [
       '-hide_banner', '-loglevel', 'error', '-y',
-      '-fflags', '+genpts+discardcorrupt',
+      '-fflags', '+nobuffer+genpts+discardcorrupt',
+      '-flags', 'low_delay',
+      '-probesize', '32768',
+      '-analyzeduration', '500000',
       '-rtsp_transport', 'tcp',
       '-i', getInputUrl(device),
       '-t', String(segSec),
