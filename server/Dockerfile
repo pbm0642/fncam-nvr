@@ -5,11 +5,8 @@ ENV TZ=Asia/Shanghai \
     DATA_DIR=/data \
     MEDIAMTX_VERSION=v1.9.3
 
-# 使用国内镜像加速安装 ffmpeg 和 curl
+# 安装 ffmpeg 和 curl
 RUN set -eux; \
-    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
-      sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources; \
-    fi; \
     apt-get update; \
     apt-get install -y --no-install-recommends ffmpeg curl ca-certificates tzdata; \
     rm -rf /var/lib/apt/lists/*
