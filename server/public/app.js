@@ -670,7 +670,36 @@ function rebuildPlaybackGrid() {
       if (!wtDragging && pbIsPlaying && slot.currentRec && !video.paused) {
         const primary = pbSlots.find((s) => s.currentRec && !s.video.paused);
         if (primary === slot) {
-          pbCurrentSec = Math.floor(slot.currentRec._startSec + video.currentTime);
+          const masterSec = slot.currentRec._startSec + video.currentTime;
+          const newSec = Math.floor(masterSec);
+          if (newSec !== pbCurrentSec) {
+            pbCurrentSec = newSec;
+            // 主时钟走到新的一秒时，自动唤醒刚好进入录像区间的等待画面
+            pbSlots.forEach((other) => {
+              if (!other.currentRec) {
+                const hit = pbRecordings.find(
+                  (r) => r.device_id === other.device.id && pbCurrentSec >= r._startSec && pbCurrentSec <= r._endSec
+                );
+                if (hit) seekSinglePbSlot(other, pbCurrentSec, true);
+              }
+            });
+          }
+          // 无感微变速同步：副画面偏差 0.35~3.0s 时 ±6% 丝滑追平，绝不硬跳画面
+          pbSlots.forEach((other) => {
+            if (other === slot || !other.currentRec || other.video.paused) return;
+            const otherSec = other.currentRec._startSec + other.video.currentTime;
+            const drift = masterSec - otherSec;
+            if (Math.abs(drift) > 0.35 && Math.abs(drift) <= 3.0) {
+              const targetRate = wtSpeed * (drift > 0 ? 1.06 : 0.94);
+              if (Math.abs(other.video.playbackRate - targetRate) > 0.01) {
+                other.video.playbackRate = targetRate;
+              }
+            } else if (Math.abs(drift) <= 0.15) {
+              if (Math.abs(other.video.playbackRate - wtSpeed) > 0.01) {
+                other.video.playbackRate = wtSpeed;
+              }
+            }
+          });
           drawWebTimeline();
         }
       }
@@ -678,11 +707,12 @@ function rebuildPlaybackGrid() {
 
     video.addEventListener('ended', () => {
       if (!slot.currentRec) return;
+      const endedId = slot.currentRec.id;
       const next = pbRecordings.find(
-        (r) => r.device_id === dev.id && r._startSec >= slot.currentRec._endSec - 2 && r.id !== slot.currentRec.id
+        (r) => r.device_id === dev.id && r.id !== endedId && pbCurrentSec >= r._startSec - 2 && pbCurrentSec <= r._endSec
       );
       if (next) {
-        seekSinglePbSlot(slot, next._startSec, true);
+        seekSinglePbSlot(slot, Math.max(pbCurrentSec, next._startSec), true);
       } else {
         setSlotNoRecording(slot, '该时段无录像');
       }
@@ -706,10 +736,9 @@ function setSlotNoRecording(slot, text) {
 }
 
 function seekSinglePbSlot(slot, epochSec, autoPlay) {
+  // 严格匹配当前时间点，绝不提前抢跑未来的录像
   const rec = pbRecordings.find(
     (r) => r.device_id === slot.device.id && epochSec >= r._startSec && epochSec <= r._endSec
-  ) || pbRecordings.find(
-    (r) => r.device_id === slot.device.id && r._startSec >= epochSec && r._startSec - epochSec <= 30
   );
 
   if (!rec) {
@@ -1444,14 +1473,118 @@ function renderTimeSyncStatus(info) {
   `;
 }
 
+function renderCamFilterCards() {
+  const box = $('camFilterGrid');
+  if (!box) return;
+  if (!devicesCache.length) {
+    box.innerHTML = '<div style="color:#64748b;font-size:13px;">暂无摄像机，请先在「摄像机管理」中添加设备。</div>';
+    return;
+  }
+  box.innerHTML = devicesCache.map((d) => {
+    const irOn = Boolean(d.ir_glare_filter);
+    const thresh = Math.max(180, Math.min(254, Number(d.ir_glare_threshold || 235)));
+    const thinOn = Boolean(d.thin_line_filter);
+    const isOnvif = d.motion_source === 'onvif';
+    return `
+      <div class="cam-filter-card" data-fdev="${d.id}">
+        <div class="cam-filter-head">
+          <div class="cam-filter-name">
+            <span class="nvr-cam-dot ${d.status === 'online' ? 'online' : ''}"></span>
+            <span>${d.name}</span>
+            <span class="badge">${isOnvif ? '摄像机 ONVIF' : 'NAS 算法'}</span>
+          </div>
+          <span class="cam-filter-saved" id="fSaved_${d.id}">✓ 已生效</span>
+        </div>
+
+        <div class="cam-filter-row">
+          <div class="cam-filter-label">
+            <strong>忽略近距红外过曝反光</strong>
+            <span>自动跳过死白高光像素变化（如晾衣架/支架）</span>
+          </div>
+          <label class="ui-switch">
+            <input type="checkbox" ${irOn ? 'checked' : ''} onchange="saveCamFilter(${d.id}, { ir_glare_filter: this.checked })" />
+            <span class="ui-switch-track"></span>
+          </label>
+        </div>
+
+        <div class="cam-thresh-box ${irOn ? '' : 'disabled'}" id="fThreshBox_${d.id}">
+          <div class="cam-thresh-top">
+            <span>过曝亮度阈值（180 ~ 254，越低过滤越强）</span>
+            <strong style="color:#60a5fa;" id="fThreshVal_${d.id}">${thresh}</strong>
+          </div>
+          <div class="cam-thresh-controls">
+            <input type="range" min="180" max="254" value="${thresh}" class="cam-thresh-slider"
+                   id="fRange_${d.id}"
+                   oninput="syncCamThreshUI(${d.id}, this.value)"
+                   onchange="saveCamFilter(${d.id}, { ir_glare_threshold: Number(this.value) })" />
+            <input type="number" min="180" max="254" value="${thresh}" class="input cam-thresh-num"
+                   id="fNum_${d.id}"
+                   onchange="syncCamThreshUI(${d.id}, this.value); saveCamFilter(${d.id}, { ir_glare_threshold: Number(this.value) })" />
+          </div>
+        </div>
+
+        <div class="cam-filter-row">
+          <div class="cam-filter-label">
+            <strong>过滤细线条与飞虫晃动</strong>
+            <span>要求成片实心目标才触发，滤掉细线、蛛丝与飞虫</span>
+          </div>
+          <label class="ui-switch">
+            <input type="checkbox" ${thinOn ? 'checked' : ''} onchange="saveCamFilter(${d.id}, { thin_line_filter: this.checked })" />
+            <span class="ui-switch-track"></span>
+          </label>
+        </div>
+
+        ${isOnvif ? '<div class="cam-filter-tip">当前为摄像机自带 ONVIF 侦测；如需启用本过滤，请在「摄像机管理 → 编辑 → 侦测与抗干扰」切为「NAS 本机算法」。</div>' : ''}
+      </div>
+    `;
+  }).join('');
+}
+
+window.syncCamThreshUI = function (devId, val) {
+  const v = Math.max(180, Math.min(254, parseInt(val, 10) || 235));
+  const r = $(`fRange_${devId}`);
+  const n = $(`fNum_${devId}`);
+  const t = $(`fThreshVal_${devId}`);
+  if (r) r.value = v;
+  if (n) n.value = v;
+  if (t) t.textContent = String(v);
+};
+
+window.saveCamFilter = async function (devId, patch) {
+  if (patch.ir_glare_filter !== undefined) {
+    const box = $(`fThreshBox_${devId}`);
+    if (box) box.classList.toggle('disabled', !patch.ir_glare_filter);
+  }
+  try {
+    const updated = await api(`/api/v1/devices/${devId}/motion-filter`, {
+      method: 'PUT',
+      body: JSON.stringify(patch)
+    });
+    const idx = devicesCache.findIndex((d) => d.id === devId);
+    if (idx >= 0) devicesCache[idx] = updated;
+    const saved = $(`fSaved_${devId}`);
+    if (saved) {
+      saved.classList.add('show');
+      clearTimeout(saved._t);
+      saved._t = setTimeout(() => saved.classList.remove('show'), 1800);
+    }
+  } catch (e) {
+    alert(e.message);
+  }
+};
+
 async function loadSettings() {
-  const s = await api('/api/v1/settings');
+  const [s] = await Promise.all([
+    api('/api/v1/settings'),
+    loadDevices()
+  ]);
   $('setSensitivity').value = s.motion_sensitivity;
   $('setStopDelay').value = s.motion_stop_delay;
   $('setPreRecord').value = s.pre_record_seconds !== undefined ? s.pre_record_seconds : 5;
   $('setQuality').value = s.record_quality;
   $('setKeepDays').value = s.keep_days;
   $('setMaxGb').value = s.max_storage_gb;
+  renderCamFilterCards();
   try {
     const syncInfo = await api('/api/v1/system/sync-time');
     renderTimeSyncStatus(syncInfo);
