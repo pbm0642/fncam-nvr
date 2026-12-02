@@ -109,6 +109,9 @@ function presentDevice(dev, pathStatus = null) {
     motion_roi: typeof dev.motion_roi === 'string' && dev.motion_roi.length === 144 ? dev.motion_roi : defaultRoi,
     anti_interference: dev.anti_interference !== false,
     trigger_on_interference: Boolean(dev.trigger_on_interference),
+    ir_glare_filter: Boolean(dev.ir_glare_filter),
+    ir_glare_threshold: Math.max(180, Math.min(254, Number(dev.ir_glare_threshold || 235))),
+    thin_line_filter: Boolean(dev.thin_line_filter),
     stream_resolution: dev.stream_resolution || 'original',
     stream_fps: Number(dev.stream_fps || 0),
     stream_quality: Math.max(1, Math.min(5, Number(dev.stream_quality || 3))),
@@ -391,6 +394,15 @@ async function handleRequest(req, res) {
           if (body.trigger_on_interference !== undefined) {
             dev.trigger_on_interference = Boolean(body.trigger_on_interference);
           }
+          if (body.ir_glare_filter !== undefined) {
+            dev.ir_glare_filter = Boolean(body.ir_glare_filter);
+          }
+          if (body.ir_glare_threshold !== undefined) {
+            dev.ir_glare_threshold = Math.max(180, Math.min(254, parseInt(body.ir_glare_threshold, 10) || 235));
+          }
+          if (body.thin_line_filter !== undefined) {
+            dev.thin_line_filter = Boolean(body.thin_line_filter);
+          }
           if (['original', '1920x1080', '1280x720', '640x360'].includes(body.stream_resolution)) {
             dev.stream_resolution = body.stream_resolution;
           }
@@ -415,6 +427,27 @@ async function handleRequest(req, res) {
           store.saveDb();
           return ok(res, null, '摄像机已删除');
         }
+      }
+
+      // Hot-update per-camera IR glare & thin-line/insect filter (zero FFmpeg restart)
+      const motionFilterMatch = pathname.match(/^\/api\/v1\/devices\/(\d+)\/motion-filter$/);
+      if (motionFilterMatch && method === 'PUT') {
+        const id = parseInt(motionFilterMatch[1], 10);
+        const body = await readJsonBody(req);
+        const db = store.getDb();
+        const dev = db.devices.find((d) => d.id === id);
+        if (!dev) return fail(res, '设备不存在', 404);
+        if (body.ir_glare_filter !== undefined) {
+          dev.ir_glare_filter = Boolean(body.ir_glare_filter);
+        }
+        if (body.ir_glare_threshold !== undefined) {
+          dev.ir_glare_threshold = Math.max(180, Math.min(254, parseInt(body.ir_glare_threshold, 10) || 235));
+        }
+        if (body.thin_line_filter !== undefined) {
+          dev.thin_line_filter = Boolean(body.thin_line_filter);
+        }
+        store.saveDb();
+        return ok(res, presentDevice(dev), '过滤参数已实时生效');
       }
 
       // Start live stream (Web & Android compatible)
