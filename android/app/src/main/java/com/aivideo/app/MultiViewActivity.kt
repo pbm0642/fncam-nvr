@@ -713,11 +713,10 @@ class MultiViewActivity : AppCompatActivity() {
     }
 
     private fun seekSlotToEpoch(slot: CameraSlot, epochSec: Long) {
+        // 严格匹配当前时间点，绝不提前抢跑未来的录像
         val rec = allRecordings.firstOrNull {
             it.deviceId == slot.device.id && epochSec in it.startEpochSec..it.endEpochSec
-        } ?: allRecordings
-            .filter { it.deviceId == slot.device.id && it.startEpochSec >= epochSec && it.startEpochSec - epochSec <= 30 }
-            .minByOrNull { it.startEpochSec }
+        }
 
         if (rec == null) {
             slot.currentRecording = null
@@ -782,10 +781,12 @@ class MultiViewActivity : AppCompatActivity() {
     private fun playNextRecordingSegment(slot: CameraSlot) {
         val cur = slot.currentRecording ?: return
         val next = allRecordings
-            .filter { it.deviceId == slot.device.id && it.startEpochSec >= cur.endEpochSec - 2 && it.id != cur.id }
+            .filter { it.deviceId == slot.device.id && it.id != cur.id && currentEpochSec in (it.startEpochSec - 2)..it.endEpochSec }
             .minByOrNull { it.startEpochSec }
         if (next != null) {
-            seekSlotToEpoch(slot, next.startEpochSec)
+            seekSlotToEpoch(slot, maxOf(currentEpochSec, next.startEpochSec))
+        } else {
+            seekSlotToEpoch(slot, currentEpochSec)
         }
     }
 
@@ -1268,6 +1269,15 @@ class MultiViewActivity : AppCompatActivity() {
                         currentEpochSec = posSec
                         timelineRuler.setCurrentEpochSec(posSec)
                         updateTimeBubble(posSec)
+                        // 主时钟走到新时刻时，自动唤醒刚好进入录像区间的等待画面
+                        slots.forEach { other ->
+                            if (other.currentRecording == null) {
+                                val hasHit = allRecordings.any {
+                                    it.deviceId == other.device.id && posSec in it.startEpochSec..it.endEpochSec
+                                }
+                                if (hasHit) seekSlotToEpoch(other, posSec)
+                            }
+                        }
                     }
                 }
                 // 每 30 秒自动刷新当天录像与事件列表，新录完的片段自动显示蓝条
