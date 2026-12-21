@@ -429,8 +429,8 @@ async function ensurePlaybackDatesLoaded(dateList) {
     );
     const byId = new Map(pbRecordings.map((r) => [r.id, r]));
     for (const r of recs) {
-      const s = parseEpochSec(r.started_at);
-      const e = Math.max(s + (r.duration || 1), parseEpochSec(r.ended_at));
+      const s = r.started_at_ms ? (r.started_at_ms / 1000) : parseEpochSec(r.started_at);
+      const e = r.ended_at_ms ? (r.ended_at_ms / 1000) : Math.max(s + (r.duration || 1), parseEpochSec(r.ended_at));
       byId.set(r.id, Object.assign({}, r, { _startSec: s, _endSec: e }));
     }
     pbRecordings = [...byId.values()].sort((a, b) => a._startSec - b._startSec);
@@ -674,13 +674,13 @@ function rebuildPlaybackGrid() {
           const newSec = Math.floor(masterSec);
           if (newSec !== pbCurrentSec) {
             pbCurrentSec = newSec;
-            // 主时钟走到新的一秒时，自动唤醒刚好进入录像区间的等待画面
+            // 主时钟走到新的一秒时，自动唤醒刚好进入录像区间的等待画面（传入精确浮点毫秒 masterSec）
             pbSlots.forEach((other) => {
               if (!other.currentRec) {
                 const hit = pbRecordings.find(
-                  (r) => r.device_id === other.device.id && pbCurrentSec >= r._startSec && pbCurrentSec <= r._endSec
+                  (r) => r.device_id === other.device.id && masterSec >= r._startSec && masterSec <= r._endSec
                 );
-                if (hit) seekSinglePbSlot(other, pbCurrentSec, true);
+                if (hit) seekSinglePbSlot(other, masterSec, true);
               }
             });
           }
@@ -973,8 +973,8 @@ async function loadRecordings() {
   ]);
 
   pbRecordings = recs.map((r) => {
-    const s = parseEpochSec(r.started_at);
-    const e = Math.max(s + (r.duration || 1), parseEpochSec(r.ended_at));
+    const s = r.started_at_ms ? (r.started_at_ms / 1000) : parseEpochSec(r.started_at);
+    const e = r.ended_at_ms ? (r.ended_at_ms / 1000) : Math.max(s + (r.duration || 1), parseEpochSec(r.ended_at));
     return Object.assign({}, r, { _startSec: s, _endSec: e });
   }).sort((a, b) => a._startSec - b._startSec);
 

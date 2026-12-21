@@ -137,7 +137,9 @@ function presentRecording(rec) {
     size: rec.size || 0,
     size_text: store.formatSize(rec.size || 0),
     started_at: rec.started_at,
+    started_at_ms: Number(rec.started_at_ms || 0),
     ended_at: rec.ended_at || rec.started_at,
+    ended_at_ms: Number(rec.ended_at_ms || 0),
     locked: Boolean(rec.locked),
     file_url: `/api/v1/recordings/${rec.id}/file`,
     play_url: `/api/v1/recordings/${rec.id}/play`
@@ -952,6 +954,8 @@ async function bootstrapDevices() {
   }
   // Sync all cameras to network time once after startup
   syncAllCamerasTime('startup').catch((e) => console.error('[time-sync] startup error:', e.message));
+  // One-time background repair of historical recording timestamps
+  recorder.repairHistoricalRecordings().catch((e) => console.error('[repair] error:', e.message));
 }
 
 const server = http.createServer(handleRequest);

@@ -116,11 +116,20 @@ function startPreRecordBuffer(device) {
     fs.mkdirSync(dir, { recursive: true });
   } catch {}
 
-  const state = { proc: null, dir, stopped: false, restartTimer: null };
+  const state = { proc: null, dir, stopped: false, restartTimer: null, gen: 0 };
   preRecordBuffers.set(device.id, state);
 
   const launch = () => {
     if (state.stopped) return;
+    state.gen++;
+    // 重启 FFmpeg 前清空旧切片，避免不同进程的 PTS 时间基准混拼
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        if (f.endsWith('.ts') || f.endsWith('.tmp') || f.endsWith('.m3u8')) {
+          try { fs.unlinkSync(path.join(dir, f)); } catch {}
+        }
+      }
+    } catch {}
     const db = store.getDb();
     const quality = db.settings.record_quality || 'copy';
     const playlist = path.join(dir, 'ring.m3u8');
@@ -169,6 +178,31 @@ function stopPreRecordBuffer(deviceId) {
   safeKill(state.proc);
   preRecordBuffers.delete(deviceId);
   try { fs.rmSync(state.dir, { recursive: true, force: true }); } catch {}
+}
+
+function parseRingExtinfDurations(dir) {
+  const map = new Map();
+  if (!dir) return map;
+  const playlist = path.join(dir, 'ring.m3u8');
+  try {
+    if (!fs.existsSync(playlist)) return map;
+    const lines = fs.readFileSync(playlist, 'utf8').split(/\r?\n/);
+    let pendingDur = 0;
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line.startsWith('#EXTINF:')) {
+        const dur = parseFloat(line.slice('#EXTINF:'.length));
+        if (Number.isFinite(dur) && dur > 0.1 && dur < 30) pendingDur = dur;
+      } else if (!line.startsWith('#') && line.endsWith('.ts')) {
+        if (pendingDur > 0) {
+          map.set(path.basename(line), pendingDur);
+          pendingDur = 0;
+        }
+      }
+    }
+  } catch {}
+  return map;
 }
 
 function listCompletedRingSegments(dir) {
@@ -234,13 +268,15 @@ function startMotionRecording(device) {
   fs.mkdirSync(workDir, { recursive: true });
 
   const ringState = preRecordBuffers.get(device.id);
+  const startGen = ringState ? ringState.gen : 0;
   const triggerMs = Date.now();
   const collectedKeys = new Set();
   const copiedFiles = [];
+  let firstSegStartMs = 0;
   let lastSegMtimeMs = 0;
   let seq = 0;
 
-  const copySegment = (seg) => {
+  const copySegment = (seg, extinfMap) => {
     const key = `${seg.name}_${Math.floor(seg.mtimeMs)}`;
     if (collectedKeys.has(key)) return false;
     const dst = path.join(workDir, `seg_${String(seq++).padStart(6, '0')}.ts`);
@@ -248,6 +284,11 @@ function startMotionRecording(device) {
       fs.copyFileSync(seg.full, dst);
       collectedKeys.add(key);
       copiedFiles.push(dst);
+      // 用单切片实时内核落盘时间戳减去该片精确 #EXTINF 时长，彻底消除 FFmpeg 累计漂移
+      if (!firstSegStartMs && extinfMap && extinfMap.has(seg.name)) {
+        const durSec = extinfMap.get(seg.name);
+        firstSegStartMs = Math.round(seg.mtimeMs - durSec * 1000);
+      }
       if (seg.mtimeMs > lastSegMtimeMs) lastSegMtimeMs = seg.mtimeMs;
       return true;
     } catch {
@@ -255,20 +296,21 @@ function startMotionRecording(device) {
     }
   };
 
-  // 从同一个常驻环形缓存取预录切片（0 断档、不另起第二路 FFmpeg）
+  // 从同一个常驻环形缓存取预录切片（0 断档、不另起第二路 FFmpeg），并按单切片落盘时刻 - #EXTINF 精准计算起点
+  const initExtinfMap = ringState ? parseRingExtinfDurations(ringState.dir) : new Map();
   const existing = ringState ? listCompletedRingSegments(ringState.dir) : [];
   let baselineMtimeMs = triggerMs - 2500;
   if (preSec > 0 && existing.length > 0) {
     const maxPreSegments = Math.max(1, Math.ceil(preSec / 2));
     const picked = existing.slice(-maxPreSegments);
-    picked.forEach(copySegment);
+    picked.forEach((seg) => copySegment(seg, initExtinfMap));
     baselineMtimeMs = picked[picked.length - 1].mtimeMs;
   } else if (existing.length > 0) {
     baselineMtimeMs = existing[existing.length - 1].mtimeMs;
   }
 
   const actualPreSec = preSec > 0 ? copiedFiles.length * 2 : 0;
-  const effectiveStartMs = triggerMs - actualPreSec * 1000;
+  const effectiveStartMs = firstSegStartMs || (triggerMs - actualPreSec * 1000);
 
   const ts = store.nowStr(new Date(effectiveStartMs)).replace(/[: ]/g, '-');
   const fileName = `motion_${ts}.mp4`;
@@ -286,18 +328,21 @@ function startMotionRecording(device) {
     duration: 0,
     size: 0,
     started_at: store.nowStr(new Date(effectiveStartMs)),
-    ended_at: ''
+    started_at_ms: effectiveStartMs,
+    ended_at: '',
+    ended_at_ms: 0
   };
   db.recordings.push(rec);
   store.saveDb();
 
   const collectNewSegments = () => {
     const curRing = preRecordBuffers.get(device.id);
-    if (!curRing) return;
+    if (!curRing || curRing.gen !== startGen) return;
+    const extinfMap = !firstSegStartMs ? parseRingExtinfDurations(curRing.dir) : null;
     const files = listCompletedRingSegments(curRing.dir);
     for (const seg of files) {
       if (seg.mtimeMs >= baselineMtimeMs) {
-        if (copySegment(seg)) {
+        if (copySegment(seg, extinfMap)) {
           baselineMtimeMs = Math.max(baselineMtimeMs, seg.mtimeMs);
         }
       }
@@ -315,7 +360,7 @@ function startMotionRecording(device) {
     collectNewSegments();
     await stitchSegmentsToMp4(copiedFiles, finalMp4Path);
     try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
-    await finalizeRecording(recId, finalMp4Path, effectiveStartMs, lastSegMtimeMs);
+    await finalizeRecording(recId, finalMp4Path, effectiveStartMs, lastSegMtimeMs, firstSegStartMs);
   };
 
   activeRecProcs.set(recId, {
@@ -345,9 +390,11 @@ function probeDurationSec(filePath) {
     const ffprobeBin = config.ffmpegPath && config.ffmpegPath.endsWith('ffmpeg')
       ? config.ffmpegPath.replace(/ffmpeg$/, 'ffprobe')
       : 'ffprobe';
+    // 优先读取纯视频轨时长，避免音视频头尾长度差导致 1~2 秒偏移；读不到时自动回退 format=duration
     const args = [
       '-v', 'error',
-      '-show_entries', 'format=duration',
+      '-select_streams', 'v:0',
+      '-show_entries', 'stream=duration:format=duration',
       '-of', 'default=noprint_wrappers=1:nokey=1',
       filePath
     ];
@@ -357,8 +404,11 @@ function probeDurationSec(filePath) {
     p.stdout.on('data', (chunk) => { out += chunk.toString('utf8'); });
     p.on('close', () => {
       clearTimeout(timer);
-      const val = parseFloat(out.trim());
-      resolve(Number.isFinite(val) && val > 0.5 ? val : null);
+      const vals = out
+        .split(/\r?\n/)
+        .map((line) => parseFloat(line.trim()))
+        .filter((v) => Number.isFinite(v) && v > 0.5);
+      resolve(vals.length > 0 ? vals[0] : null);
     });
     p.on('error', () => {
       clearTimeout(timer);
@@ -367,7 +417,7 @@ function probeDurationSec(filePath) {
   });
 }
 
-async function finalizeRecording(recId, filePath, startMs, exactEndMs = 0) {
+async function finalizeRecording(recId, filePath, startMs, exactEndMs = 0, exactStartMs = 0) {
   const db = store.getDb();
   const rec = db.recordings.find((r) => r.id === recId);
   if (!rec) return;
@@ -381,18 +431,108 @@ async function finalizeRecording(recId, filePath, startMs, exactEndMs = 0) {
     return;
   }
 
-  // 用 ffprobe 读出 MP4 真实精确时长，结合最后一个切片落盘时间反推真实起点，消除关键帧间隔导致的多路回放时间错位
-  const probedSec = await probeDurationSec(filePath);
-  const finalDurationSec = probedSec ? Math.max(1, Math.round(probedSec)) : Math.max(1, Math.round((endMs - startMs) / 1000));
-  const finalStartMs = probedSec ? Math.round(endMs - probedSec * 1000) : startMs;
+  // 用单切片 EXTINF 精确毫秒起点 + ffprobe 时长，并严格对照真实墙钟时长做合理性校验，防止 PTS 跳变产生数小时假蓝条
+  const nowMs = Date.now();
+  const baseStartMs = exactStartMs > 0 ? exactStartMs : startMs;
+  const wallSec = Math.max(1, (endMs - baseStartMs) / 1000);
+  const rawProbedSec = await probeDurationSec(filePath);
+  const probedValid = rawProbedSec &&
+    rawProbedSec > 0.5 &&
+    rawProbedSec <= wallSec + 15 &&
+    rawProbedSec <= Math.max(60, wallSec * 1.8);
+  const usedDurationSec = probedValid ? rawProbedSec : wallSec;
+  const finalDurationSec = Math.max(1, Math.round(usedDurationSec));
+
+  let finalStartMs = baseStartMs;
+  let finalEndMs = endMs;
+  if (exactStartMs > 0) {
+    finalStartMs = exactStartMs;
+    finalEndMs = Math.round(exactStartMs + usedDurationSec * 1000);
+  } else {
+    finalStartMs = Math.round(endMs - usedDurationSec * 1000);
+    finalEndMs = endMs;
+  }
+  if (finalEndMs > nowMs + 2000) {
+    finalEndMs = nowMs;
+    finalStartMs = Math.min(finalStartMs, finalEndMs - 1000);
+  }
 
   rec.status = 'done';
   rec.size = size;
   rec.duration = finalDurationSec;
   rec.started_at = store.nowStr(new Date(finalStartMs));
-  rec.ended_at = store.nowStr(new Date(endMs));
+  rec.started_at_ms = finalStartMs;
+  rec.ended_at = store.nowStr(new Date(finalEndMs));
+  rec.ended_at_ms = finalEndMs;
+  rec.exact_ts = true;
   store.saveDb();
-  console.log(`[recorder] 录像完成 #${recId}: ${rec.started_at} ~ ${rec.ended_at} (${rec.duration}s, ${store.formatSize(size)})`);
+  console.log(`[recorder] 录像完成 #${recId}: ${rec.started_at} ~ ${rec.ended_at} (${rec.duration}s, ${store.formatSize(size)}${exactStartMs > 0 ? ', EXTINF精准毫秒' : ''}${!probedValid && rawProbedSec ? ', PTS异常已按墙钟修正' : ''})`);
+}
+
+/**
+ * 启动时自动修复：1) 未校正过的历史录像；2) 因 PTS 跳变导致体积极小却标称数小时的异常假长条
+ */
+async function repairHistoricalRecordings() {
+  const db = store.getDb();
+  let fixed = 0;
+  let clampedPts = 0;
+
+  // 1) 修复体积/时长明显异常的 PTS 假长条（如 2MB 却标称 >5 分钟，平均码率 <20KB/s）
+  for (const rec of db.recordings) {
+    if (rec.status !== 'done') continue;
+    const dur = Number(rec.duration || 0);
+    const sz = Number(rec.size || 0);
+    if (dur > 300 && sz > 0 && (sz / dur) < 20 * 1024) {
+      const estDur = Math.max(5, Math.min(180, Math.round(sz / (240 * 1024))));
+      const startMs = Number(rec.started_at_ms || 0) ||
+        Date.parse((rec.started_at || '').replace(' ', 'T')) || Date.now();
+      const endMs = startMs + estDur * 1000;
+      rec.duration = estDur;
+      rec.started_at_ms = startMs;
+      rec.ended_at = store.nowStr(new Date(endMs));
+      rec.ended_at_ms = endMs;
+      rec.exact_ts = true;
+      clampedPts++;
+    }
+  }
+
+  // 2) 一次性校正未处理过的历史旧录像
+  const candidates = db.recordings.filter((r) => r.status === 'done' && !r.exact_ts && r.file_path);
+  for (const rec of candidates) {
+    if (!fs.existsSync(rec.file_path)) {
+      rec.exact_ts = true;
+      continue;
+    }
+    const probedSec = await probeDurationSec(rec.file_path);
+    if (!probedSec || (probedSec > 300 && rec.size > 0 && (rec.size / probedSec) < 20 * 1024)) {
+      rec.exact_ts = true;
+      continue;
+    }
+    let endMs = 0;
+    if (rec.ended_at) {
+      const parsed = Date.parse(rec.ended_at.replace(' ', 'T'));
+      if (Number.isFinite(parsed) && parsed > 1700000000000) endMs = parsed;
+    }
+    if (!endMs) {
+      try { endMs = Math.round(fs.statSync(rec.file_path).mtimeMs); } catch {}
+    }
+    if (endMs > 0) {
+      const realStartMs = Math.round(endMs - probedSec * 1000);
+      rec.started_at = store.nowStr(new Date(realStartMs));
+      rec.started_at_ms = realStartMs;
+      rec.ended_at = store.nowStr(new Date(endMs));
+      rec.ended_at_ms = endMs;
+      rec.duration = Math.max(1, Math.round(probedSec));
+      fixed++;
+    }
+    rec.exact_ts = true;
+  }
+
+  if (fixed > 0 || clampedPts > 0) {
+    store.saveDb();
+    console.log(`[recorder] 自动修复完成: 历史校正 ${fixed} 条，PTS异常假长条修正 ${clampedPts} 条`);
+  }
+  return { total: candidates.length, fixed, clampedPts };
 }
 
 function triggerMotionHit(device, state, detailText) {
@@ -545,9 +685,40 @@ function analyzeFrame(device, state, frame) {
   const irGlareFilter = Boolean(liveDev.ir_glare_filter);
   const irGlareThreshold = Math.max(180, Math.min(254, Number(liveDev.ir_glare_threshold || 235)));
   const thinLineFilter = Boolean(liveDev.thin_line_filter);
+  const antiInterference = liveDev.anti_interference !== false;
+  const triggerOnInterference = Boolean(liveDev.trigger_on_interference);
 
   const W = 160;
   const H = 90;
+
+  // 开启抗干扰时先计算有效区域的全局平均亮度偏移 deltaMean，自动抵消夜间红外/路灯/自动曝光全局闪烁
+  let deltaMean = 0;
+  if (antiInterference) {
+    let sumDelta = 0;
+    let cnt = 0;
+    for (let y = 0; y < H; y++) {
+      const cellRow = (y / 10) | 0;
+      const rowOffset = y * W;
+      for (let x = 0; x < W; x++) {
+        if (roi) {
+          const cellCol = (x / 10) | 0;
+          if (roi[cellRow * 16 + cellCol] !== '1') continue;
+        }
+        const idx = rowOffset + x;
+        const curVal = frame[idx];
+        const prevVal = state.prevFrame[idx];
+        if (irGlareFilter && (curVal >= irGlareThreshold || prevVal >= irGlareThreshold)) continue;
+        sumDelta += (curVal - prevVal);
+        cnt++;
+      }
+    }
+    if (cnt > 0) deltaMean = sumDelta / cnt;
+  }
+
+  // 全局闪光明显时适度抬高像素噪点容差，消除白车车漆等高反光面的非线性亮度波动
+  const absDeltaMean = Math.abs(deltaMean);
+  const pixelDiffThreshold = 24 + (antiInterference && absDeltaMean >= 5 ? Math.min(28, absDeltaMean * 0.65) : 0);
+
   let activePixels = 0;
   let changed = 0;
   const diffMask = thinLineFilter ? new Uint8Array(W * H) : null;
@@ -568,8 +739,8 @@ function analyzeFrame(device, state, frame) {
         continue;
       }
       activePixels++;
-      const diff = Math.abs(curVal - prevVal);
-      if (diff > 24) {
+      const diff = Math.abs((curVal - prevVal) - deltaMean);
+      if (diff > pixelDiffThreshold) {
         if (diffMask) diffMask[idx] = 1;
         else changed++;
       }
@@ -598,8 +769,6 @@ function analyzeFrame(device, state, frame) {
   const ratio = changed / activePixels;
 
   // 抗干扰判断：>55% 区域瞬间突变通常是开灯/夜视红外切换/强车灯闪烁
-  const antiInterference = liveDev.anti_interference !== false;
-  const triggerOnInterference = Boolean(liveDev.trigger_on_interference);
   if (antiInterference && ratio >= 0.55) {
     if (!triggerOnInterference) {
       state.consecutiveHits = 0;
@@ -821,5 +990,6 @@ module.exports = {
   stopAllForDevice,
   captureSnapshot,
   runStorageCleanup,
+  repairHistoricalRecordings,
   getDeviceRuntimeStatus
 };
