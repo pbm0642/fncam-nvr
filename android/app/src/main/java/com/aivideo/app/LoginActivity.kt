@@ -252,8 +252,7 @@ private fun LoginScreen(
 
             Text(
                 text = "FnCam NVR",
-                style = MochiTheme.textStyles.headlineMedium,
-                fontWeight = FontWeight.Bold,
+                style = MochiTheme.textStyles.headlineMedium.copy(fontWeight = FontWeight.Bold),
                 color = Color.White
             )
             Spacer(Modifier.height(4.dp))
@@ -366,7 +365,7 @@ private fun LoginScreen(
             ) {
                 Text(
                     text = statusMessage ?: "登 录",
-                    fontWeight = FontWeight.SemiBold
+                    style = MochiTheme.textStyles.labelLarge.copy(fontWeight = FontWeight.SemiBold)
                 )
             }
 
