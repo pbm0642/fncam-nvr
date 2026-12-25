@@ -253,7 +253,7 @@ class MultiViewActivity : AppCompatActivity() {
                 },
                 onSelectRecording = { rec, downloadMode ->
                     if (downloadMode) {
-                        enqueueDownload(rec)
+                        enqueueRecordingDownload(rec)
                     } else {
                         focusedDeviceId = rec.deviceId
                         currentEpochSec = rec.startEpochSec
