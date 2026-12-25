@@ -71,9 +71,9 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("org.jetbrains.kotlinx:kotlinx-collections-immutable:0.5.2")
-    implementation("io.github.feice11:mochi-compose:0.7.1")
-    implementation("io.github.feice11:mochi-ios:0.7.1")
-    implementation("io.github.feice11:mochi-icons:0.7.1")
+    implementation("io.github.feice11:mochi-compose:0.7.0")
+    implementation("io.github.feice11:mochi-ios:0.7.0")
+    implementation("io.github.feice11:mochi-icons:0.7.0")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
