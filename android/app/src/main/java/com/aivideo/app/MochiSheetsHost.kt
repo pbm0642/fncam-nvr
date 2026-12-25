@@ -1,12 +1,10 @@
 package com.aivideo.app
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -100,10 +98,9 @@ fun MochiMultiViewOverlay(
                 MochiSheetType.MENU -> {
                     MochiSheetHeader(title = "FnCam NVR")
                     MochiSheetContent {
-                        androidx.compose.foundation.layout.Column(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
                                 .padding(bottom = 16.dp)
                         ) {
                             MochiListSection(header = "当前连接") {
@@ -145,7 +142,7 @@ fun MochiMultiViewOverlay(
                                     chevron = true,
                                     leading = { MochiLucideIcon("globe", size = 18.dp) },
                                     onClick = {
-                                        sheetState.dismiss()
+                                        sheetState.hide()
                                         onOpenWebAdmin()
                                     }
                                 )
@@ -164,7 +161,7 @@ fun MochiMultiViewOverlay(
                                                 { MochiLucideIcon("check", size = 18.dp, tint = Color(0xFF3B82F6)) }
                                             } else null,
                                             onClick = {
-                                                sheetState.dismiss()
+                                                sheetState.hide()
                                                 if (!isCurrent) onSwitchAccount(acc)
                                             }
                                         )
@@ -176,7 +173,7 @@ fun MochiMultiViewOverlay(
 
                             MochiButton(
                                 onClick = {
-                                    sheetState.dismiss()
+                                    sheetState.hide()
                                     onLogout()
                                 },
                                 style = MochiButtonStyle.Tonal,
@@ -212,7 +209,7 @@ fun MochiMultiViewOverlay(
                                         { MochiLucideIcon("check", size = 18.dp, tint = Color(0xFF3B82F6)) }
                                     } else null,
                                     onClick = {
-                                        sheetState.dismiss()
+                                        sheetState.hide()
                                         onSelectSpeed(speed)
                                     }
                                 )
@@ -224,10 +221,9 @@ fun MochiMultiViewOverlay(
                 MochiSheetType.LAYOUT -> {
                     MochiSheetHeader(title = "布局与画面设置")
                     MochiSheetContent {
-                        androidx.compose.foundation.layout.Column(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
                                 .padding(bottom = 16.dp)
                         ) {
                             val layouts = listOf(
@@ -245,7 +241,7 @@ fun MochiMultiViewOverlay(
                                             { MochiLucideIcon("check", size = 18.dp, tint = Color(0xFF3B82F6)) }
                                         } else null,
                                         onClick = {
-                                            sheetState.dismiss()
+                                            sheetState.hide()
                                             onSelectLayout(mode)
                                         }
                                     )
@@ -288,7 +284,7 @@ fun MochiMultiViewOverlay(
                                     title = "下载当前回放录像",
                                     chevron = true,
                                     onClick = {
-                                        sheetState.dismiss()
+                                        sheetState.hide()
                                         onDownloadActiveRecording()
                                     }
                                 )
@@ -323,15 +319,14 @@ fun MochiMultiViewOverlay(
                 MochiSheetType.RECORDINGS -> {
                     MochiSheetHeader(title = if (controller.recordingsDownloadMode) "下载录像 (${controller.selectedDate})" else "录像列表 (${controller.selectedDate})")
                     MochiSheetContent {
-                        androidx.compose.foundation.layout.Column(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
                                 .padding(bottom = 16.dp)
                         ) {
                             MochiButton(
                                 onClick = {
-                                    sheetState.dismiss()
+                                    sheetState.hide()
                                     onPickDate()
                                 },
                                 style = MochiButtonStyle.Tonal,
@@ -353,7 +348,7 @@ fun MochiMultiViewOverlay(
                                             subtitle = "${if (rec.type == "motion") "移动侦测" else "连续录像"} · ${rec.duration}秒 · ${rec.sizeText}",
                                             chevron = true,
                                             onClick = {
-                                                sheetState.dismiss()
+                                                sheetState.hide()
                                                 onSelectRecording(rec, controller.recordingsDownloadMode)
                                             }
                                         )
@@ -367,15 +362,14 @@ fun MochiMultiViewOverlay(
                 MochiSheetType.EVENTS -> {
                     MochiSheetHeader(title = "移动侦测事件 (${controller.selectedDate})")
                     MochiSheetContent {
-                        androidx.compose.foundation.layout.Column(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
                                 .padding(bottom = 16.dp)
                         ) {
                             MochiButton(
                                 onClick = {
-                                    sheetState.dismiss()
+                                    sheetState.hide()
                                     onPickDate()
                                 },
                                 style = MochiButtonStyle.Tonal,
@@ -396,7 +390,7 @@ fun MochiMultiViewOverlay(
                                             subtitle = ev.createdAt,
                                             chevron = true,
                                             onClick = {
-                                                sheetState.dismiss()
+                                                sheetState.hide()
                                                 onSelectEvent(ev)
                                             }
                                         )

@@ -389,7 +389,7 @@ private fun LoginScreen(
                                 username = acc.username
                                 password = acc.password
                                 useHttps = acc.useHttps
-                                historySheet.dismiss()
+                                historySheet.hide()
                             }
                         )
                     }

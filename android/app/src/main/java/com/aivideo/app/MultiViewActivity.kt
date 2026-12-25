@@ -243,7 +243,7 @@ class MultiViewActivity : AppCompatActivity() {
                     if (nextIds.isEmpty()) {
                         Toast.makeText(this, "请至少保留一路摄像机", Toast.LENGTH_SHORT).show()
                     } else {
-                        SessionPrefs.setSelectedDeviceIds(this, nextIds)
+                        SessionPrefs.setSelectedDeviceIds(this, nextIds.toList())
                         mochiOverlay.selectedDeviceIds = nextIds
                         applySelectedDevices()
                         singleFullscreenDeviceId = null
