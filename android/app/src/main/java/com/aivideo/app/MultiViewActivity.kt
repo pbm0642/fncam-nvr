@@ -31,6 +31,7 @@ import androidx.annotation.OptIn
 import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.ui.platform.ComposeView
 import androidx.core.content.ContextCompat
 import androidx.core.view.GravityCompat
 import androidx.drawerlayout.widget.DrawerLayout
@@ -126,6 +127,7 @@ class MultiViewActivity : AppCompatActivity() {
     private var currentEpochSec: Long = System.currentTimeMillis() / 1000L
     private var lastBackPressMs: Long = 0L
     private var tickerJob: Job? = null
+    private val mochiOverlay = MochiOverlayController()
 
     private val timeOnlyFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val dateTimeBubbleFormat = SimpleDateFormat("MM/dd HH:mm:ss", Locale.getDefault())
@@ -156,6 +158,7 @@ class MultiViewActivity : AppCompatActivity() {
         setupTopBar()
         setupTimelineControls()
         setupDrawer()
+        setupMochiOverlay()
         setupBackNavigation()
         registerPipReceiver()
         updateLiveButtonStates()
@@ -192,13 +195,107 @@ class MultiViewActivity : AppCompatActivity() {
         llSavedServers = findViewById(R.id.llSavedServers)
     }
 
+    private fun setupMochiOverlay() {
+        findViewById<ComposeView>(R.id.mochiOverlayCompose).setContent {
+            MochiMultiViewOverlay(
+                controller = mochiOverlay,
+                onSwitchAccount = { acc -> switchToSavedAccount(acc) },
+                onOpenWebAdmin = {
+                    val intent = Intent(this, WebViewerActivity::class.java).apply {
+                        putExtra(WebViewerActivity.EXTRA_URL, currentAccount.normalizedBaseUrl())
+                    }
+                    startActivity(intent)
+                },
+                onLogout = {
+                    SessionPrefs.clearToken(this)
+                    redirectToLogin(true)
+                },
+                onSelectSpeed = { speed ->
+                    playbackSpeed = speed
+                    btnSpeed.text = if (speed >= 8.0f) "MAX" else "${speed}x"
+                    if (!isLiveMode) {
+                        slots.forEach { it.player.playbackParameters = PlaybackParameters(playbackSpeed) }
+                    }
+                },
+                onSelectLayout = { mode ->
+                    layoutMode = mode
+                    singleFullscreenDeviceId = null
+                    currentPage = 0
+                    SessionPrefs.setLayoutMode(this, mode)
+                    rebuildGridAndPlay()
+                },
+                onToggleInfoBar = { enabled ->
+                    showInfoBar = enabled
+                    SessionPrefs.setShowInfoBar(this, enabled)
+                    slots.forEach { it.tvName.visibility = if (enabled) View.VISIBLE else View.GONE }
+                },
+                onToggleAspectRatio = { enabled ->
+                    keepAspectRatio = enabled
+                    SessionPrefs.setKeepAspectRatio(this, enabled)
+                    ivBottomAspect.alpha = if (enabled) 1.0f else 0.45f
+                    val mode = if (enabled) AspectRatioFrameLayout.RESIZE_MODE_FIT else AspectRatioFrameLayout.RESIZE_MODE_FILL
+                    slots.forEach { it.playerView.resizeMode = mode }
+                },
+                onDownloadActiveRecording = { downloadActiveRecording() },
+                onToggleCameraVisible = { devId, checked ->
+                    val nextIds = visibleDevices.map { it.id }.toMutableSet()
+                    if (checked) nextIds.add(devId) else nextIds.remove(devId)
+                    if (nextIds.isEmpty()) {
+                        Toast.makeText(this, "请至少保留一路摄像机", Toast.LENGTH_SHORT).show()
+                    } else {
+                        SessionPrefs.setSelectedDeviceIds(this, nextIds)
+                        mochiOverlay.selectedDeviceIds = nextIds
+                        applySelectedDevices()
+                        singleFullscreenDeviceId = null
+                        currentPage = 0
+                        rebuildGridAndPlay()
+                    }
+                },
+                onSelectRecording = { rec, downloadMode ->
+                    if (downloadMode) {
+                        enqueueDownload(rec)
+                    } else {
+                        focusedDeviceId = rec.deviceId
+                        currentEpochSec = rec.startEpochSec
+                        timelineRuler.setCurrentEpochSec(currentEpochSec)
+                        updateTimeBubble(currentEpochSec)
+                        seekAllToEpoch(currentEpochSec)
+                    }
+                },
+                onSelectEvent = { ev ->
+                    focusedDeviceId = ev.deviceId
+                    currentEpochSec = ev.epochSec
+                    timelineRuler.setCurrentEpochSec(currentEpochSec)
+                    updateTimeBubble(currentEpochSec)
+                    seekAllToEpoch(currentEpochSec)
+                },
+                onPickDate = { showDatePicker() }
+            )
+        }
+    }
+
+    private fun syncMochiOverlayState() {
+        mochiOverlay.currentHost = currentAccount.displayHost()
+        mochiOverlay.currentUser = currentAccount.username
+        mochiOverlay.savedAccounts = SessionPrefs.getHistory(this)
+        mochiOverlay.currentSpeed = playbackSpeed
+        mochiOverlay.layoutMode = layoutMode
+        mochiOverlay.showInfoBar = showInfoBar
+        mochiOverlay.keepAspectRatio = keepAspectRatio
+        mochiOverlay.allDevices = allDevices
+        mochiOverlay.selectedDeviceIds = visibleDevices.map { it.id }.toSet()
+        mochiOverlay.selectedDate = selectedDate
+        mochiOverlay.recordings = allRecordings
+        mochiOverlay.events = allEvents
+    }
+
     private fun setupTopBar() {
         findViewById<View>(R.id.btnDrawer).setOnClickListener {
-            renderDrawerServers()
-            drawerLayout.openDrawer(GravityCompat.START)
+            syncMochiOverlayState()
+            mochiOverlay.open(MochiSheetType.MENU)
         }
 
-        // 红圈图标：系统浮动小窗（画中画 PiP）
+        // 系统浮动小窗（画中画 PiP）
         findViewById<View>(R.id.btnPageSwitch).setOnClickListener {
             enterPipMode()
         }
@@ -219,7 +316,8 @@ class MultiViewActivity : AppCompatActivity() {
         }
 
         findViewById<View>(R.id.btnMoreMenu).setOnClickListener {
-            showLayoutBottomSheet()
+            syncMochiOverlayState()
+            mochiOverlay.open(MochiSheetType.LAYOUT)
         }
     }
 
@@ -249,7 +347,8 @@ class MultiViewActivity : AppCompatActivity() {
         }
 
         btnSpeed.setOnClickListener {
-            showSpeedBottomSheet()
+            syncMochiOverlayState()
+            mochiOverlay.open(MochiSheetType.SPEED)
         }
 
         tvCurrentTime.setOnClickListener { showDatePicker() }
@@ -278,7 +377,9 @@ class MultiViewActivity : AppCompatActivity() {
             timelineRuler.zoomOut()
         }
         findViewById<View>(R.id.btnBottomPlayback).setOnClickListener {
-            showRecordingsDialog(downloadMode = false)
+            syncMochiOverlayState()
+            mochiOverlay.recordingsDownloadMode = false
+            mochiOverlay.open(MochiSheetType.RECORDINGS)
         }
         ivBottomAspect.alpha = if (keepAspectRatio) 1.0f else 0.45f
         findViewById<View>(R.id.btnBottomAspect).setOnClickListener {
@@ -294,7 +395,8 @@ class MultiViewActivity : AppCompatActivity() {
             Toast.makeText(this, if (keepAspectRatio) "已开启固定纵横比" else "已切换铺满画面", Toast.LENGTH_SHORT).show()
         }
         findViewById<View>(R.id.btnBottomEdit).setOnClickListener {
-            showEditLayoutDialog()
+            syncMochiOverlayState()
+            mochiOverlay.open(MochiSheetType.CAMERA_PICKER)
         }
     }
 
